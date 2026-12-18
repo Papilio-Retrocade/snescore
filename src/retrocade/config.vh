@@ -28,6 +28,7 @@
 `define SNES_FREQ 21_484_400
 `define PIXEL_FREQ 74_250_000
 
-// `define S0_N
-// `define S1_N
+`define S0_N   // Retrocade Key1 (T10) is active low
+`define S1_N   // no second button: the unconnected pin idles high (pull-up) = released
 `define LED_N
+`define RETROCADE_DEBUG

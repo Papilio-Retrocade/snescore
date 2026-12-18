@@ -27,8 +27,8 @@ package board_config is
     constant SNES_FREQ  : integer := 21_484_400;
     constant PIXEL_FREQ : integer := 74_250_000;
 
-    constant S0_N : boolean := false;
-    constant S1_N : boolean := false;
+    constant S0_N : boolean := true;
+    constant S1_N : boolean := true;
     constant LED_N : boolean := true;
 
 end package board_config;

@@ -1147,6 +1147,41 @@ wire [7:0] overlay_x;
 wire [7:0] overlay_y;
 
 `ifdef MISTLE
+wire        overlay_c;
+wire [14:0] overlay_color_c;
+
+`ifdef RETROCADE_DEBUG
+// Bring-up status boxes in the top left corner of the picture (green = 1, red = 0):
+// 0 sdram_ready, 1 pll_snes_lock, 2 loading seen, 3 header_finished seen, 4 loaded, 5 snes_resetn
+// Row 2 (loader handshake): 0 sd_busy seen, 1 sd_outen seen, 2 sd_done seen, 3 parser byte seen,
+// 4 loader state bit 0 (live), 5 loader state bit 1 (live)
+wire [7:0] dbg_comp;
+reg dbg_loading_seen = 1'b0, dbg_header_seen = 1'b0;
+reg dbg_busy_seen = 1'b0, dbg_outen_seen = 1'b0, dbg_done_seen = 1'b0, dbg_byte_seen = 1'b0;
+always @(posedge mclk) begin
+    if (loading) dbg_loading_seen <= 1'b1;
+    if (header_finished) dbg_header_seen <= 1'b1;
+    if (dbg_comp[1]) dbg_busy_seen <= 1'b1;
+    if (dbg_comp[2]) dbg_outen_seen <= 1'b1;
+    if (dbg_comp[3]) dbg_done_seen <= 1'b1;
+    if (loader_byte_accepted) dbg_byte_seen <= 1'b1;
+end
+wire [5:0] dbg_bits  = {snes_resetn, loaded, dbg_header_seen, dbg_loading_seen, pll_snes_lock, sdram_ready};
+wire [5:0] dbg_bits2 = {dbg_comp[5:4], dbg_byte_seen, dbg_done_seen, dbg_outen_seen, dbg_busy_seen};
+wire [7:0] dbg_xo = overlay_x - 8'd4;
+wire [2:0] dbg_idx = (dbg_xo >= 8'd144) ? 3'd7 : 3'(dbg_xo / 8'd24);
+wire dbg_col_ok = overlay_x >= 8'd4 && (dbg_xo % 8'd24) < 8'd20 && dbg_idx < 3'd6;
+wire dbg_row1 = overlay_y >= 8'd4  && overlay_y < 8'd20 && dbg_col_ok;
+wire dbg_row2 = overlay_y >= 8'd24 && overlay_y < 8'd40 && dbg_col_ok;
+wire dbg_in_box = dbg_row1 | dbg_row2;
+wire dbg_val = dbg_row1 ? dbg_bits[dbg_idx] : dbg_bits2[dbg_idx];
+assign overlay       = overlay_c | dbg_in_box;
+assign overlay_color = dbg_in_box ? (dbg_val ? 15'h03E0 : 15'h7C00) : overlay_color_c;
+`else
+assign overlay       = overlay_c;
+assign overlay_color = overlay_color_c;
+`endif
+
 companion companion
    (
     .clk(mclk), .resetn(resetn),
@@ -1174,8 +1209,8 @@ companion companion
 
     // integrate OSD into video data
     .osd_clk(hclk),
-    .osd_enable(overlay),
-    .osd_color(overlay_color),
+    .osd_enable(overlay_c),
+    .osd_color(overlay_color_c),
     .osd_x(overlay_x),
     .osd_y(overlay_y),
 
@@ -1191,6 +1226,9 @@ companion companion
     // rom loader interface
     .dout(loader_do), .dout_valid(loader_do_valid), .dout_ready(loader_do_ready),
     .loading(loading), .header_ok(header_ok)
+`ifdef RETROCADE_DEBUG
+    , .dbg(dbg_comp)
+`endif
 );
 `else
 assign osd_reset = 1'b0;

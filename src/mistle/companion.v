@@ -67,6 +67,9 @@ module companion (
     input	  dout_ready,
     output reg	  loading,
     input	  header_ok
+`ifdef RETROCADE_DEBUG
+    , output [7:0] dbg   // bring-up status: {state, sd_done, sd_outen, sd_busy, sd_rd}
+`endif
 );
 
 `ifndef VERILATOR
@@ -249,6 +252,9 @@ wire [7:0] sd_outdata;
 reg [14:0] rom_data_sectors;
 
 assign dout = sd_outdata;
+`ifdef RETROCADE_DEBUG
+assign dbg = {2'b00, state, sd_done, sd_outen, sd_busy, sd_rd};
+`endif
 assign dout_valid =
 	    ((state == 2'd1) && sd_outen && (sd_outaddr < 64)) ||
 	    ((state == 2'd2) && sd_outen && (sd_outaddr >= 448)) ||
@@ -319,7 +325,9 @@ always @(posedge clk) begin
 
       // wait for image to be mounted which means a cartridge
       // is inserted
-      if(image_mounted) begin
+      // An eject is reported as a mount with size 0. Ignore it: otherwise a bogus load starts,
+      // requests a sector while no file is open, and leaves the SD card controller waiting forever.
+      if(image_mounted && image_size != 24'd0) begin
 	 // check for a valid image length which is a multiple of
 	 // 128 and may have an addional 512 byte header
 	 // we can load images up to 4MB
