@@ -274,6 +274,12 @@ ODDRX1F ddr_fclk_p (
 `elsif NANO
 // Clocks for Nano 20K
 assign clk27 = sys_clk;
+`ifndef CONTROLLER_USB_HID
+// uclk (60 MHz USB clock) is unused without CONTROLLER_USB_HID, but the reset
+// synchroniser still takes it as a clock. Gowin 1.9.11.03 fails with SP00019
+// if it is undriven, so tie it to the 27 MHz input.
+assign uclk = sys_clk;
+`endif
 gowin_pll_hdmi pll_hdmi (
     .clkin(sys_clk),            // 27 Mhz input
     .clkout(hclk5),             // 371.25Mhz
