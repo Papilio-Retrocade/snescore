@@ -42,7 +42,10 @@ module snestang_top #(
     parameter PIXEL_FREQ = `PIXEL_FREQ,
     parameter SDRAM_DATA_WIDTH = `SDRAM_DATA_WIDTH,
     parameter SDRAM_ROW_WIDTH = `SDRAM_ROW_WIDTH,
-    parameter CORE_ID = 2 // SNEStang
+`ifndef CORE_ID_VAL
+`define CORE_ID_VAL 2
+`endif
+    parameter CORE_ID = `CORE_ID_VAL // SNEStang
 ) (
     input sys_clk,
 

@@ -1,6 +1,6 @@
 if {$argc == 0} {
     puts "Usage: $argv0 <device> [<controller>] [<mcu>]"
-    puts "          device: nano20k, primer25k, mega60k, mega138k, console60k, mistle_gw5a_25, mistle_nano20k"
+    puts "          device: retrocade, nano20k, primer25k, mega60k, mega138k, console60k, mistle_gw5a_25, mistle_nano20k"
     puts "      controller: snes, ds2"
     puts "             mcu: bl616, picorv32, serv"
     puts "Note: nano20k supports both controllers simultaneously, so build with just: gw_sh build.tcl nano20k"
@@ -95,6 +95,28 @@ if {$dev eq "nano20k"} {
     add_file -type verilog "src/mistle/osd_u8g2.v"
     add_file -type verilog "src/mistle/sd_card.v"
     add_file -type verilog "src/mistle_nano20k/sector_dpram.v"
+    add_file -type verilog "src/mistle/sd_rw.v"
+    add_file -type verilog "src/mistle/sdcmd_ctrl.v"
+    add_file "src/mistle/snes_xml.hex"
+    set_option -output_base_name snestang_${dev}
+} elseif {$dev eq "retrocade"} {
+    # Papilio Retrocade: Tang Primer 20K module (GW2A-18), ESP32 FPGA-Companion, 16-bit external SDRAM
+    set_device GW2A-LV18PG256C8/I7 -device_version C
+    add_file "src/retrocade/config.vh"
+    add_file -type vhdl "src/retrocade/config.vhd"
+    add_file -type verilog "src/snestang_top.v"
+    add_file -type cst "src/retrocade/snestang.cst"
+    add_file -type verilog "src/snes2hdmi.v"
+    add_file -type verilog "src/retrocade/gowin_pll_hdmi.v"
+    add_file -type verilog "src/retrocade/gowin_pll_snes.v"
+    add_file -type verilog "src/sdram_cl2_3ch.v"
+    add_file -type verilog "src/mistle/companion.v"
+    add_file -type verilog "src/mistle/mcu_spi.v"
+    add_file -type verilog "src/mistle/sysctrl.v"
+    add_file -type verilog "src/mistle/hid.v"
+    add_file -type verilog "src/mistle/osd_u8g2.v"
+    add_file -type verilog "src/mistle/sd_card.v"
+    add_file -type verilog "src/retrocade/sector_dpram.v"
     add_file -type verilog "src/mistle/sd_rw.v"
     add_file -type verilog "src/mistle/sdcmd_ctrl.v"
     add_file "src/mistle/snes_xml.hex"
@@ -272,6 +294,8 @@ if {$dev eq "nano20k"} {
     add_file -type sdc "src/nano20k/snestang.sdc"
 } elseif {$dev eq "mistle_nano20k"} {
     add_file -type sdc "src/mistle_nano20k/snestang.sdc"
+} elseif {$dev eq "retrocade"} {
+    add_file -type sdc "src/retrocade/snestang.sdc"
 } elseif {$controller eq "mistle"} {
     add_file -type sdc "src/snestang_mistle.sdc"
 } else {
