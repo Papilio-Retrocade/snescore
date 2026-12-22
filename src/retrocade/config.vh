@@ -31,4 +31,4 @@
 `define S0_N   // Retrocade Key1 (T10) is active low
 `define S1_N   // no second button: the unconnected pin idles high (pull-up) = released
 `define LED_N
-`define RETROCADE_DEBUG
+// `define RETROCADE_DEBUG
