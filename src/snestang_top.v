@@ -55,10 +55,12 @@ module snestang_top #(
     input s0,
 `endif
 
+`ifndef RETROCADE
 `ifndef MCU_ALT
     // UART is used by internal bl616 companion when MCU_ALT flag is set
     input UART_RXD,
     output UART_TXD,
+`endif
 `endif
 
     // HDMI TX
@@ -105,10 +107,12 @@ module snestang_top #(
     output spi_irqn,  // out
 `endif
 
+`ifndef RETROCADE
 `ifdef S1_N
     input s1_n,
 `else
     input s1,
+`endif
 `endif
 `endif
 
@@ -182,7 +186,9 @@ module snestang_top #(
 `endif
 
     // LED
+`ifndef RETROCADE
     output [1:0] led
+`endif
 );
 
 `ifdef VERILATOR
@@ -222,8 +228,13 @@ wire s0 = ~s0_n;
 `endif
 
 `ifdef MISTLE
+`ifdef RETROCADE
+// Retrocade has no second button: no port, so no pin is left unplaced
+wire s1 = 1'b0;
+`else
 `ifdef S1_N
 wire s1 = ~s1_n;
+`endif
 `endif
 `endif
 
@@ -1480,12 +1491,14 @@ always @(posedge mclk) begin    // halt SNES during snes dram refresh on line 2
 end
 `endif
 
+`ifndef RETROCADE
 `ifdef LED_N
 assign led[0] = ~resetn;
 assign led[1] = ~loaded;
 `else
 assign led[0] = resetn;
 assign led[1] = loaded;
+`endif
 `endif
 
 `ifdef VERILATOR
