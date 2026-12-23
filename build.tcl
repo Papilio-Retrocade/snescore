@@ -318,3 +318,19 @@ set_option -use_cpu_as_gpio 1
 set_option -multi_boot 1
 
 run all
+
+# Retrocade: fail the build if any port was left without an IO_LOC. Gowin would
+# put it on an arbitrary pin (e.g. the module's DDR3 control lines).
+if {$dev eq "retrocade"} {
+    if {[info exists ::env(CHECK_PINS)]} {
+        set check_pins $::env(CHECK_PINS)
+    } else {
+        set check_pins "C:/development/papilio-works/tools/retrocade/check_pins.py"
+    }
+    if {[catch {exec python -I $check_pins [pwd]} pins_out]} {
+        puts $pins_out
+        puts "ERROR: check_pins.py failed: unplaced pins (or checker missing)"
+        exit 1
+    }
+    puts $pins_out
+}

@@ -182,7 +182,11 @@ module snestang_top #(
     output [SDRAM_ROW_WIDTH-1:0] O_sdram_addr,     // multiplexed SDRAM row/column address
     output [SDRAM_DATA_WIDTH/8-1:0] O_sdram_dqm,
 
+`ifdef RETROCADE
+    output [1:0] O_sdram_ba         // 4 banks (last port: Retrocade has no led)
+`else
     output [1:0] O_sdram_ba,        // 4 banks
+`endif
 `endif
 
     // LED
