@@ -35,3 +35,19 @@ Build: `gw_sh build.tcl retrocade_ddr3`, 17.5k logic (85%), timing met.
   (ARAM/VRAM on the carrier SDRAM) has requests in flight, so fixed-latency read data is lost or sampled in the wrong cycle.
 - Next ideas: only stall at points where no ARAM/VRAM request is outstanding, or give ARAM/VRAM handshake-aware data; check WRAM
   (DDR3) write/read ordering; compare against the stock Retrocade build frame by frame.
+
+## Update 2 (Dec 25, late): runtime eye training fixes the DDR3 reads
+- Same RTL gave good reads in one build and a stuck low-byte data bit (DQ1) in the next four, and the read-phase sweep
+  (rclksel/rclkpos) did not change anything: those only gate DQS, not the capture phase. So the capture eye sits near
+  one edge on this board and moves with placement.
+- Fix: `dll_off` input on the controller (added to the DLL step that feeds the DQS blocks). At boot the wrapper writes and
+  reads back 256 words at 32 offsets (-32..+30 steps of ~0.025 ns), finds the longest passing run and uses its centre
+  (`final_off`, shown in row 8 high byte). Boot self test, then continuous live read-back while the core runs
+  (row 3: error count, 0 means clean).
+- Result on the board (build 17): self test clean, live error count 0 while the core runs, picture appears.
+- STA note: `dqs_hold` -> DQS HOLD shows -2.6 ns because the SDC relates pclk and fclk4; the baseline had them async.
+  Not the cause (same value in a good and bad build).
+- Still open: HelloWorld renders garbage (glyph-like noise with the registered stall, sparse red/green objects with a
+  combinational stall, build 18). CPU runs real code from DDR3, so the remaining fault is in how the stalled core talks to
+  ROM/WRAM/BSRAM data or to the unchanged ARAM/VRAM SDRAM. Next: compare ROM reads against a known pattern while the core
+  runs (done: live check reads clean), then check WRAM byte writes and the SDRAM channel timing under `snes_enable` gating.
