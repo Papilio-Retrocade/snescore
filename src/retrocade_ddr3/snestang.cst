@@ -1,4 +1,4 @@
-// FIT TEST (DDR3 instead of the carrier SDRAM). Papilio Retrocade (Tang Primer 20K module, GW2A-LV18PG256C8/I7) pins for snescore.
+// Papilio Retrocade (Tang Primer 20K module, GW2A-LV18PG256C8/I7) pins for snescore.
 // Pins from Papilio-Retrocade/NanoApple2 src/tang/retrocade/nanoapple2.cst (8f6a32c), which came from the
 // C64Nano Retrocade port (95ab772) and ran on the board on Dec 16 2026. Port names are snescore's.
 // CHECK ON THE BENCH: papilio_retrocade_hardware/cst/Papilio_RetroCade_SDRAM.cst (and the older SNESTang
@@ -48,6 +48,91 @@ IO_PORT "sdcmd" IO_TYPE=LVCMOS33 PULL_MODE=UP BANK_VCCIO=3.3;
 IO_LOC "sdclk" N10;
 IO_PORT "sdclk" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=4 BANK_VCCIO=3.3;
 
+// SDRAM (16-bit)
+IO_LOC "IO_sdram_dq[0]" K13;
+IO_PORT "IO_sdram_dq[0]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "IO_sdram_dq[1]" K12;
+IO_PORT "IO_sdram_dq[1]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "IO_sdram_dq[2]" K11;
+IO_PORT "IO_sdram_dq[2]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "IO_sdram_dq[3]" L13;
+IO_PORT "IO_sdram_dq[3]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "IO_sdram_dq[4]" H15;
+IO_PORT "IO_sdram_dq[4]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "IO_sdram_dq[5]" G16;
+IO_PORT "IO_sdram_dq[5]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "IO_sdram_dq[6]" H14;
+IO_PORT "IO_sdram_dq[6]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "IO_sdram_dq[7]" H16;
+IO_PORT "IO_sdram_dq[7]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "IO_sdram_dq[8]" C12;
+IO_PORT "IO_sdram_dq[8]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "IO_sdram_dq[9]" B12;
+IO_PORT "IO_sdram_dq[9]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "IO_sdram_dq[10]" E16;
+IO_PORT "IO_sdram_dq[10]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "IO_sdram_dq[11]" F15;
+IO_PORT "IO_sdram_dq[11]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "IO_sdram_dq[12]" D16;
+IO_PORT "IO_sdram_dq[12]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "IO_sdram_dq[13]" E10;
+IO_PORT "IO_sdram_dq[13]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "IO_sdram_dq[14]" D10;
+IO_PORT "IO_sdram_dq[14]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "IO_sdram_dq[15]" D11;
+IO_PORT "IO_sdram_dq[15]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+
+IO_LOC "O_sdram_addr[0]" N15;
+IO_PORT "O_sdram_addr[0]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "O_sdram_addr[1]" R16;
+IO_PORT "O_sdram_addr[1]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "O_sdram_addr[2]" P15;
+IO_PORT "O_sdram_addr[2]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "O_sdram_addr[3]" P16;
+IO_PORT "O_sdram_addr[3]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "O_sdram_addr[4]" H13;
+IO_PORT "O_sdram_addr[4]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "O_sdram_addr[5]" G14;
+IO_PORT "O_sdram_addr[5]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "O_sdram_addr[6]" G15;
+IO_PORT "O_sdram_addr[6]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "O_sdram_addr[7]" F14;
+IO_PORT "O_sdram_addr[7]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "O_sdram_addr[8]" F16;
+IO_PORT "O_sdram_addr[8]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "O_sdram_addr[9]" E15;
+IO_PORT "O_sdram_addr[9]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "O_sdram_addr[10]" N16;
+IO_PORT "O_sdram_addr[10]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "O_sdram_addr[11]" D14;
+IO_PORT "O_sdram_addr[11]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "O_sdram_addr[12]" A15;
+IO_PORT "O_sdram_addr[12]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+
+IO_LOC "O_sdram_ba[0]" L16;
+IO_PORT "O_sdram_ba[0]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "O_sdram_ba[1]" N14;
+IO_PORT "O_sdram_ba[1]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+
+IO_LOC "O_sdram_dqm[0]" J15;
+IO_PORT "O_sdram_dqm[0]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "O_sdram_dqm[1]" B13;
+IO_PORT "O_sdram_dqm[1]" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+
+IO_LOC "O_sdram_clk" A14;
+IO_PORT "O_sdram_clk" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "O_sdram_wen_n" K16;
+IO_PORT "O_sdram_wen_n" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "O_sdram_ras_n" K15;
+IO_PORT "O_sdram_ras_n" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "O_sdram_cas_n" K14;
+IO_PORT "O_sdram_cas_n" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "O_sdram_cs_n" L14;
+IO_PORT "O_sdram_cs_n" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_LOC "O_sdram_cke" B14;
+IO_PORT "O_sdram_cke" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+
+// DDR3 of the Tang Primer 20K module: pins copied unchanged from tang20k.cst of nand2mario/ddr3-tang-primer-20k
 // DDR3 of the Tang Primer 20K module (fit test): pins copied unchanged from tang20k.cst of
 // nand2mario/ddr3-tang-primer-20k. No carrier SDRAM pin is used in this build.
 // DDR pins

@@ -70,6 +70,7 @@ module ddr3_controller
     input      [BANK_WIDTH+ROW_WIDTH+COL_WIDTH-1:0] 
                       addr,         // word address
     input      [15:0] din,          // 16-bit data input
+    input       [1:0] be,           // byte enables for writes (1 = write that byte); hold stable during a write
     output    [15:0]  dout,         // word output
     output    [127:0] dout128,      // 128-bit data output
     output reg        data_ready = 1'b0,   // available 6 cycles after wr is set
@@ -691,8 +692,8 @@ generate
 
         // DM is aligned with DQ
         OSER8_MEM #(.TCLK_SOURCE("DQSW270")) oser_dm(
-            .D0(dm_out[0]), .D1(dm_out[1]), .D2(dm_out[2]), .D3(dm_out[3]), 
-            .D4(dm_out[4]), .D5(dm_out[5]), .D6(dm_out[6]), .D7(dm_out[7]), 
+            .D0(dm_out[0] | ~be[i2]), .D1(dm_out[1] | ~be[i2]), .D2(dm_out[2] | ~be[i2]), .D3(dm_out[3] | ~be[i2]), 
+            .D4(dm_out[4] | ~be[i2]), .D5(dm_out[5] | ~be[i2]), .D6(dm_out[6] | ~be[i2]), .D7(dm_out[7] | ~be[i2]), 
             .FCLK(fclk), .PCLK(pclk), .TCLK(clk_dqsw270[i2]), .RESET(~rst_lock_n), .Q0(DDR3_DM[i2])
         );
     end

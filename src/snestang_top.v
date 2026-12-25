@@ -169,8 +169,8 @@ module snestang_top #(
     input flash_spi_clk_ts,
 `endif
 
-`ifdef DDR3_FIT
-    // Fit test: Tang Primer 20K module DDR3 instead of the carrier SDRAM
+`ifdef DDR3_HYB
+    // Tang Primer 20K module DDR3 (ROM, WRAM, BSRAM); the carrier SDRAM keeps ARAM and VRAM
     inout  [15:0] DDR3_DQ,
     inout  [1:0]  DDR3_DQS,
     output [13:0] DDR3_A,
@@ -182,8 +182,9 @@ module snestang_top #(
     output DDR3_nRESET,
     output DDR3_CKE,
     output DDR3_ODT,
-    output [1:0] DDR3_DM
-`elsif VERILATOR
+    output [1:0] DDR3_DM,
+`endif
+`ifdef VERILATOR
 `else
     // SDRAM
     output O_sdram_clk,
@@ -238,9 +239,7 @@ wire hclk /* synthesis syn_keep = 1 */;
 // Board-specific 60 MHz USB clock. Supply it from a PLL when USB HID is enabled.
 wire uclk /* synthesis syn_keep = 1 */;
 
-`ifndef DDR3_FIT
 assign O_sdram_clk = fclk_p;
-`endif
 
 wire pause;
 
@@ -557,7 +556,8 @@ always @(posedge mclk, negedge iosys_resetn) begin
         snes_resetn <= iosys_resetn & ~loading & !osd_reset;
 end
 
-assign snes_enable = loaded && ~pause_snes_for_frame_sync;
+wire ddr_stall;
+assign snes_enable = loaded && ~pause_snes_for_frame_sync && ~ddr_stall;
 
 wire sysclkf_ce, sysclkr_ce;
 wire overlay;
@@ -987,23 +987,21 @@ always @(posedge mclk) begin
     end
 end
 
-`ifdef DDR3_FIT
+`ifdef DDR3_HYB
 sdram_snes_ddr3 sdram(
-    .clk27(sys_clk), .clk(fclk), .mclk(mclk), .clkref(DOT_CLK_CE), .resetn(sdram_resetn), .ready(sdram_ready), .refreshing(sdram_refreshing),
-
-    // DDR3 pins (module)
+    .clk27(sys_clk),
     .DDR3_DQ(DDR3_DQ), .DDR3_DQS(DDR3_DQS), .DDR3_A(DDR3_A), .DDR3_BA(DDR3_BA),
     .DDR3_nWE(DDR3_nWE), .DDR3_nRAS(DDR3_nRAS), .DDR3_nCAS(DDR3_nCAS), .DDR3_CK(DDR3_CK),
     .DDR3_nRESET(DDR3_nRESET), .DDR3_CKE(DDR3_CKE), .DDR3_ODT(DDR3_ODT), .DDR3_DM(DDR3_DM),
 `else
 sdram_snes sdram(
+`endif
     .clk(fclk), .mclk(mclk), .clkref(DOT_CLK_CE), .resetn(sdram_resetn), .ready(sdram_ready), .refreshing(sdram_refreshing),
 
     // SDRAM pins
     .SDRAM_DQ(IO_sdram_dq), .SDRAM_A(O_sdram_addr), .SDRAM_BA(O_sdram_ba),
     .SDRAM_nCS(O_sdram_cs_n), .SDRAM_nWE(O_sdram_wen_n), .SDRAM_nRAS(O_sdram_ras_n),
     .SDRAM_nCAS(O_sdram_cas_n), .SDRAM_CKE(O_sdram_cke), .SDRAM_DQM(O_sdram_dqm),
-`endif
 
     // WRAM accesses
     .wram_addr(wram_addr_sd), .wram_din(wram_din), .wram_dout(wram_word),
@@ -1051,6 +1049,24 @@ sdram_snes sdram(
     .rv_req(rv_req), .rv_req_ack(rv_sdram_req_ack), .rv_ds(rv_ds), .rv_we(rv_wstrb != 0)
 `endif
 );
+
+`ifdef DDR3_HYB
+// DDR3 has no fixed schedule: freeze the whole SNES core while a ROM/WRAM/BSRAM read is not yet answered.
+// The condition is registered, so the core runs one extra mclk after a miss; the data is sampled later.
+reg ddr_stall_r;
+always @(posedge mclk) begin
+    if (~resetn) ddr_stall_r <= 1'b0;
+    else ddr_stall_r <= (rom_rd && (rom_req != rom_req_ack || ROM_ADDR[22:1] != rom_addr_sd[22:1] || !rom_word_valid))
+                     || (wram_rd && (wram_req != wram_req_ack || WRAM_ADDR[16:1] != wram_addr_sd[16:1] || !wram_word_valid))
+                     || (bsram_rd && (bsram_req != bsram_req_ack || BSRAM_ADDR != bsram_addr_sd || !bsram_word_valid))
+                     // a write that arrives while the previous DDR3 request is still open would be dropped
+                     || (wram_wr && wram_req != wram_req_ack)
+                     || (bsram_wr && bsram_req != bsram_req_ack);
+end
+assign ddr_stall = ddr_stall_r;
+`else
+assign ddr_stall = 1'b0;
+`endif
 
 assign loader_do_ready = (rom_req == rom_req_ack);
 assign loader_byte_accepted = loader_do_valid && loader_do_ready;
@@ -1209,7 +1225,28 @@ always @(posedge mclk) begin
     if (loader_byte_accepted) dbg_byte_seen <= 1'b1;
 end
 wire [5:0] dbg_bits  = {snes_resetn, loaded, dbg_header_seen, dbg_loading_seen, pll_snes_lock, sdram_ready};
+`ifdef DDR3_HYB
+// Row 2 (DDR3 hybrid): 0 stall now, 1 stall seen, 2 ROM write seen, 3 ROM read after load seen,
+// 4 stall stuck for 65536 mclk, 5 core got past the first 64 ROM reads
+reg dbg_stall_seen = 1'b0, dbg_rw_seen = 1'b0, dbg_rr_seen = 1'b0, dbg_stuck = 1'b0, dbg_many = 1'b0;
+reg [15:0] dbg_stallcnt = 16'd0;
+reg [6:0]  dbg_rrcnt = 7'd0;
+reg rom_req_q = 1'b0;
+always @(posedge mclk) begin
+    rom_req_q <= rom_req;
+    if (ddr_stall) dbg_stall_seen <= 1'b1;
+    dbg_stallcnt <= ddr_stall ? ((&dbg_stallcnt) ? dbg_stallcnt : dbg_stallcnt + 16'd1) : 16'd0;
+    if (&dbg_stallcnt) dbg_stuck <= 1'b1;
+    if (rom_req != rom_req_q && rom_we) dbg_rw_seen <= 1'b1;
+    if (rom_req != rom_req_q && !rom_we) begin
+        dbg_rr_seen <= 1'b1;
+        if (!dbg_rrcnt[6]) dbg_rrcnt <= dbg_rrcnt + 7'd1; else dbg_many <= 1'b1;
+    end
+end
+wire [5:0] dbg_bits2 = {dbg_many, dbg_stuck, dbg_rr_seen, dbg_rw_seen, dbg_stall_seen, ddr_stall};
+`else
 wire [5:0] dbg_bits2 = {dbg_comp[5:4], dbg_byte_seen, dbg_done_seen, dbg_outen_seen, dbg_busy_seen};
+`endif
 wire [7:0] dbg_xo = overlay_x - 8'd4;
 wire [2:0] dbg_idx = (dbg_xo >= 8'd144) ? 3'd7 : 3'(dbg_xo / 8'd24);
 wire dbg_col_ok = overlay_x >= 8'd4 && (dbg_xo % 8'd24) < 8'd20 && dbg_idx < 3'd6;

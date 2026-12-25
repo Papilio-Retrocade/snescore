@@ -4,7 +4,7 @@
 `define RETROCADE
 `define CORE_ID_VAL 0   // no built-in Companion menu: the core serves its own XML (like NanoApple2)
 
-`define DDR3_FIT      // fit test: board SDRAM replaced by the Tang Primer module DDR3
+`define DDR3_HYB      // ROM, WRAM, BSRAM on the Tang Primer module DDR3; ARAM and VRAM stay on the carrier SDRAM
 `define SDRAM_3CH
 // `define BSRAM_BRAM
 `define CHIP_DSPn
@@ -32,4 +32,4 @@
 `define S0_N   // Retrocade Key1 (T10) is active low
 `define S1_N   // no second button: the unconnected pin idles high (pull-up) = released
 `define LED_N
-// `define RETROCADE_DEBUG
+`define RETROCADE_DEBUG
