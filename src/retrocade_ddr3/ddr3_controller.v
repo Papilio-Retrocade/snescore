@@ -89,6 +89,7 @@ module ddr3_controller
     input             rc_ovr,       // 1: use rc_pos/rc_sel instead of the calibrated values (diagnostic sweep)
     input       [1:0] rc_pos,
     input       [2:0] rc_sel,
+    input       [7:0] dll_off,      // added to the DLL step used by the DQS blocks (runtime eye training)
     
     output [63:0] debug
 );
@@ -651,7 +652,7 @@ generate
         ) u_dqs (
             .FCLK(fclk), .PCLK(pclk), .DQSIN(DDR3_DQS[i0]), .RESET(~rst_lock_n), .HOLD(dqs_hold), 
             .RLOADN(1'b0), .WLOADN(1'b0), .RMOVE(1'b0), .WMOVE(1'b0),
-            .DLLSTEP(dllstep), .WSTEP(wstep),        // 0.625/0.025
+            .DLLSTEP(dllstep + dll_off), .WSTEP(wstep),        // 0.625/0.025
             .RCLKSEL(rclksel), .READ(dqs_read),
             .DQSR90(clk_dqsr[i0]), .WPOINT(dqs_waddr[i0]), .RPOINT(dqs_raddr[i0]), 
             .DQSW0(clk_dqsw[i0]), .DQSW270(clk_dqsw270[i0]), .RBURST(rburst[i0])

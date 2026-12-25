@@ -110,7 +110,10 @@ module sdram_snes_ddr3
     output      [7:0] bist_wstep,
     output reg [15:0] bist_g0,
     output reg [15:0] bist_g1,
-    output reg [31:0] sweep_ok
+    output reg [31:0] sweep_ok,
+    output [7:0] bist_off,
+    output reg [7:0] live_err,
+    output reg [15:0] live_cnt
 );
 
 // ---------------------------------------------------------------- SDRAM: ARAM and VRAM
@@ -157,6 +160,9 @@ wire [127:0] dout128;
 wire [15:0] dout;
 wire data_ready, busy, wl_done, rc_done;
 wire [7:0] wstep;
+reg [7:0] final_off = 8'd0;
+wire [7:0] dll_off;
+assign bist_off = final_off;
 wire [1:0] rclkpos;
 wire [2:0] rclksel;
 wire [63:0] ddr_debug;
@@ -169,7 +175,7 @@ ddr3_controller #(.ROW_WIDTH(13), .COL_WIDTH(10)) u_ddr3 (
     .din(din), .be(be), .dout128(dout128), .dout(dout), .data_ready(data_ready), .busy(busy),
     .write_level_done(wl_done), .wstep(wstep),
     .read_calib_done(rc_done), .rclkpos(rclkpos), .rclksel(rclksel),
-    .rc_ovr(rc_ovr), .rc_pos(sw[4:3]), .rc_sel(sw[2:0]),
+    .rc_ovr(1'b0), .rc_pos(2'd0), .rc_sel(3'd0), .dll_off(dll_off),
     .debug(ddr_debug),
     .DDR3_nRESET(DDR3_nRESET), .DDR3_DQ(DDR3_DQ), .DDR3_DQS(DDR3_DQS), .DDR3_A(a13),
     .DDR3_BA(DDR3_BA), .DDR3_nCS(), .DDR3_nWE(DDR3_nWE), .DDR3_nRAS(DDR3_nRAS),
@@ -190,6 +196,7 @@ assign bist_cal = {rclksel, rclkpos, wl_done, rc_done, init_done};
 reg rom_ack_p = 1'b0, wram_ack_p = 1'b0, bsram_ack_p = 1'b0, rv_ack_p = 1'b0;
 
 // ---------------------------------------------------------------- arbiter
+localparam S_LR = 4'd11, S_PICK = 4'd12;
 localparam S_WAIT = 4'd0, S_ISSUE = 4'd1, S_RUN = 4'd2, S_REF = 4'd3, S_ACK = 4'd4, S_MUX = 4'd5,
            S_BW = 4'd6, S_BWW = 4'd7, S_BR = 4'd8, S_BRW = 4'd9, S_BCMP = 4'd10;
 reg [3:0] st = S_WAIT;
@@ -197,8 +204,12 @@ reg [8:0] bi = 9'd0;                 // self test word index (0..255 write, 256.
 wire [15:0] bpat = {bi[7:0] ^ 8'h5A, bi[7:0] + 8'h3C};
 reg bphase = 1'b0;
 reg [5:0] sw = 6'd0;                 // read-phase sweep index: 0..31 = {pos,sel} override, 32 = calibrated values
-reg sw_bad = 1'b0;
-wire rc_ovr = !sw[5] && !bist_done;
+reg sw_bad = 1'b0; reg sweep_fin = 1'b0;
+reg live = 1'b0; reg lc_due = 1'b0; reg [7:0] lc = 8'd0; reg [8:0] lc_t = 9'd0;
+initial begin live_err = 8'd0; live_cnt = 16'd0; end
+reg [5:0] pk = 6'd0; reg [5:0] run = 6'd0, best = 6'd0, bstart = 6'd0, rstart = 6'd0;
+wire [7:0] sw_off = ({3'b000, sw[4:0]} - 8'd16) << 1;      // -32..+30 steps of ~0.025 ns
+assign dll_off = sw[5] ? final_off : sw_off;
 initial sweep_ok = 32'd0;
 initial begin bist_g0 = 16'd0; bist_g1 = 16'd0; bist_done = 1'b0; bist_err = 8'd0; bist_bad = 16'd0; end
 reg [1:0] ch;
@@ -272,10 +283,11 @@ always @(posedge pclk) begin
     wr <= 1'b0; rd <= 1'b0; refresh <= 1'b0;
     if (!ddr_resetn) begin
         settle <= 2'd0; st <= S_WAIT; ack <= req_b; rtimer <= 10'd0; refresh_due <= 1'b0; init_done <= 1'b0;
-        be <= 2'b11; bphase <= 1'b0; bi <= 9'd0; sw <= 6'd0; sw_bad <= 1'b0; sweep_ok <= 32'd0; bist_done <= 1'b0; bist_err <= 8'd0; bist_bad <= 16'd0;
+        be <= 2'b11; bphase <= 1'b0; bi <= 9'd0; sw <= 6'd0; sw_bad <= 1'b0; sweep_fin <= 1'b0; final_off <= 8'd0; pk <= 6'd0; run <= 6'd0; best <= 6'd0; bstart <= 6'd0; rstart <= 6'd0; live <= 1'b0; lc_due <= 1'b0; lc <= 8'd0; lc_t <= 9'd0; live_err <= 8'd0; live_cnt <= 16'd0; sweep_ok <= 32'd0; bist_done <= 1'b0; bist_err <= 8'd0; bist_bad <= 16'd0;
         rom_ack_p <= 1'b0; wram_ack_p <= 1'b0; bsram_ack_p <= 1'b0; rv_ack_p <= 1'b0;
     end else begin
         if (settle != 2'd0) settle <= settle - 2'd1;
+        lc_t <= lc_t + 9'd1; if (lc_t == 9'd511) lc_due <= 1'b1;
         if (rtimer == 10'd700) refresh_due <= 1'b1; else rtimer <= rtimer + 10'd1;
         case (st)
         S_WAIT: if (!busy) begin
@@ -283,11 +295,15 @@ always @(posedge pclk) begin
             if (refresh_due) begin
                 refresh <= 1'b1; refresh_due <= 1'b0; rtimer <= 10'd0;
                 st <= S_REF; age <= 8'd0;
+            end else if (!bist_done && wl_done && rc_done && sw == 6'd31 && sweep_fin) begin
+                st <= S_PICK;
             end else if (!bist_done && wl_done && rc_done) begin
                 st <= (bi[8]) ? S_BR : S_BW;
             end else if (found && wl_done && rc_done) begin
                 ch <= pick; rr <= pick + 2'd1;
                 st <= S_MUX;
+            end else if (bist_done && lc_due) begin
+                lc_due <= 1'b0; st <= S_LR;
             end
         end
         S_MUX: begin
@@ -308,7 +324,31 @@ always @(posedge pclk) begin
             if (is_rd && data_ready) begin got <= 1'b1; rdat <= dout; end
             if (age >= 8'd1 && !busy && (!is_rd || got)) st <= S_ACK;
         end
-        S_ACK: if (bphase) begin
+        S_PICK: begin  // longest run of passing offsets -> centre
+            if (pk < 6'd32) begin
+                if (sweep_ok[pk[4:0]]) begin
+                    if (run == 6'd0) rstart <= pk;
+                    run <= run + 6'd1;
+                    if (run + 6'd1 > best) begin best <= run + 6'd1; bstart <= (run == 6'd0) ? pk : rstart; end
+                end else run <= 6'd0;
+                pk <= pk + 6'd1;
+            end else begin
+                final_off <= ({3'b000, bstart[4:0]} + {4'b0000, best[4:1]} - 8'd16) << 1;
+                if (best == 6'd0) final_off <= 8'd0;
+                sw <= 6'd32; bi <= 9'd0; sweep_fin <= 1'b0; st <= S_WAIT;
+            end
+        end
+        S_LR: begin  // live check: read back one self-test word while the core runs
+            addr <= {3'd7, 15'd0, 8'd0} | {18'd0, lc}; is_rd <= 1'b1; be <= 2'b11; live <= 1'b1; bphase <= 1'b0;
+            st <= S_ISSUE;
+        end
+        S_ACK: if (live) begin
+            settle <= 2'd2; live <= 1'b0;
+            if (rdat != {lc ^ 8'h5A, lc + 8'h3C} && live_err != 8'hFF) live_err <= live_err + 8'd1;
+            if (live_cnt != 16'hFFFF) live_cnt <= live_cnt + 16'd1;
+            lc <= lc + 8'd1;
+            st <= S_WAIT;
+        end else if (bphase) begin
             settle <= 2'd2; be <= 2'b11; bphase <= 1'b0;
             if (is_rd) begin
                 if (bi[7:0] == 8'd0) bist_g0 <= rdat;
@@ -323,11 +363,13 @@ always @(posedge pclk) begin
                     if (sw[5]) bist_done <= 1'b1;
                     else begin
                         sweep_ok[sw[4:0]] <= !(sw_bad || rdat != bpat);
-                        sw_bad <= 1'b0; sw <= sw + 6'd1;
+                        sw_bad <= 1'b0;
+                        if (sw[4:0] == 5'd31) begin sweep_fin <= 1'b1; pk <= 6'd0; run <= 6'd0; best <= 6'd0; bstart <= 6'd0; rstart <= 6'd0; end
+                        else sw <= sw + 6'd1;
                     end
                 end
             end
-            bi <= (bi == 9'h1FF && !sw[5]) ? 9'd256 : bi + 9'd1;
+            bi <= (bi == 9'h1FF) ? 9'd0 : bi + 9'd1;
             st <= S_WAIT;
         end else begin
             settle <= 2'd2;
