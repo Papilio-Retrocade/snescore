@@ -557,6 +557,7 @@ always @(posedge mclk, negedge iosys_resetn) begin
 end
 
 wire ddr_stall;
+wire bist_done; wire [7:0] bist_err; wire [15:0] bist_bad; wire [7:0] bist_cal;
 assign snes_enable = loaded && ~pause_snes_for_frame_sync && ~ddr_stall;
 
 wire sysclkf_ce, sysclkr_ce;
@@ -635,6 +636,21 @@ main #(
 `endif
 
 // Independent ROM and WRAM requests share SDRAM channel 0 with BSRAM and RV.
+`ifdef DDR3_HYB
+// The Companion pushes ROM bytes at the SD rate and ignores dout_ready. A DDR3 write takes longer to
+// acknowledge than an SDRAM write, so words go through a 256-word FIFO and are written to DDR3 as fast as
+// it takes them. `loaded` waits until the FIFO is empty.
+reg  [15:0] ld_fifo [0:255];
+reg  [15:0] ld_q;
+reg   [8:0] ld_wp = 9'd0, ld_rp = 9'd0;
+reg  [21:0] ld_waddr = 22'd0;
+reg   [1:0] ld_wait = 2'd0;
+reg         ld_pend = 1'b0;
+wire        ld_empty = (ld_wp == ld_rp);
+wire  [8:0] ld_count = ld_wp - ld_rp;
+reg         ld_loading_q = 1'b0;
+always @(posedge mclk) ld_q <= ld_fifo[ld_rp[7:0]];
+`endif
 reg         rom_req;
 wire        rom_req_ack;
 reg  [22:0] rom_addr_sd;
@@ -782,6 +798,12 @@ always @(posedge mclk) begin
         bsram_done_r <= bsram_done;
 
     end else begin
+`ifdef DDR3_HYB
+        ld_loading_q <= loading;
+        if (loading & ~ld_loading_q) begin ld_rp <= 9'd0; ld_waddr <= 22'd0; ld_wait <= 2'd0; end
+        else if (ld_empty) ld_wait <= 2'd2;
+        else if (ld_wait != 2'd0) ld_wait <= ld_wait - 2'd1;
+`endif
         if (!wram_wr) wram_wr_r <= 0;
         if (!bsram_wr) bsram_wr_r <= 0;
         if (!aram_wr) aram_wr_r <= 0;
@@ -804,6 +826,22 @@ always @(posedge mclk) begin
                 rom_gsu <= GSU_ROM_ACCESS;
             end
 
+`ifdef DDR3_HYB
+            if (!loaded && !ld_empty && ld_wait == 2'd0) begin
+                rom_addr_sd <= {ld_waddr, 1'b0};
+                rom_word_valid <= 0;
+                rom_done_r <= rom_done;
+
+                rom_req <= ~rom_req;
+                rom_we <= 1;
+                rom_ds <= 2'b11;
+                rom_din <= ld_q;
+                rom_gsu <= 0;
+                ld_rp <= ld_rp + 9'd1;
+                ld_waddr <= ld_waddr + 22'd1;
+                ld_wait <= 2'd2;
+            end
+`else
             if (loading && loader_do_valid && loader_do_ready && header_finished && loader_addr[0]) begin
                 rom_addr_sd <= loader_addr;
                 rom_word_valid <= 0;
@@ -815,6 +853,7 @@ always @(posedge mclk) begin
                 rom_din <= {loader_do, loader_do_r};
                 rom_gsu <= 0;
             end
+`endif
         end
 
         if (wram_req == wram_req_ack) begin
@@ -993,6 +1032,7 @@ sdram_snes_ddr3 sdram(
     .DDR3_DQ(DDR3_DQ), .DDR3_DQS(DDR3_DQS), .DDR3_A(DDR3_A), .DDR3_BA(DDR3_BA),
     .DDR3_nWE(DDR3_nWE), .DDR3_nRAS(DDR3_nRAS), .DDR3_nCAS(DDR3_nCAS), .DDR3_CK(DDR3_CK),
     .DDR3_nRESET(DDR3_nRESET), .DDR3_CKE(DDR3_CKE), .DDR3_ODT(DDR3_ODT), .DDR3_DM(DDR3_DM),
+    .bist_done(bist_done), .bist_err(bist_err), .bist_bad(bist_bad), .bist_cal(bist_cal),
 `else
 sdram_snes sdram(
 `endif
@@ -1068,7 +1108,14 @@ assign ddr_stall = ddr_stall_r;
 assign ddr_stall = 1'b0;
 `endif
 
+`ifdef DDR3_HYB
+// The Companion pushes ROM bytes at the SD rate and ignores dout_ready. A DDR3 write takes longer to
+// acknowledge than an SDRAM write, so words go through a 256-word FIFO and are written to DDR3 as fast as
+// it takes them. `loaded` waits until the FIFO is empty.
+assign loader_do_ready = (ld_count < 9'd192);
+`else
 assign loader_do_ready = (rom_req == rom_req_ack);
+`endif
 assign loader_byte_accepted = loader_do_valid && loader_do_ready;
 
 reg [7:0] loader_do_r;
@@ -1098,13 +1145,31 @@ always @(posedge mclk, negedge resetn) begin
         if (loader_byte_accepted && header_finished) begin
             loader_addr <= loader_addr + 23'd1;
             loader_do_r <= loader_do;
+`ifdef DDR3_HYB
+            if (loader_addr[0]) begin
+                ld_fifo[ld_wp[7:0]] <= {loader_do, loader_do_r};
+                ld_wp <= ld_wp + 9'd1;
+            end
+`endif
         end
         if (loading & ~loading_r) begin
             loader_addr <= 0;
             loaded <= 0;
+`ifdef DDR3_HYB
+            ld_wp <= 9'd0;
+            ld_pend <= 1'b0;
+`endif
         end
+`ifdef DDR3_HYB
+        if (~loading & loading_r) ld_pend <= 1'b1;
+        if (ld_pend && ld_empty && rom_req == rom_req_ack) begin
+            loaded <= 1;
+            ld_pend <= 1'b0;
+        end
+`else
         if (~loading & loading_r)
             loaded <= 1;
+`endif
     end
 end
 
@@ -1252,8 +1317,37 @@ wire [2:0] dbg_idx = (dbg_xo >= 8'd144) ? 3'd7 : 3'(dbg_xo / 8'd24);
 wire dbg_col_ok = overlay_x >= 8'd4 && (dbg_xo % 8'd24) < 8'd20 && dbg_idx < 3'd6;
 wire dbg_row1 = overlay_y >= 8'd4  && overlay_y < 8'd20 && dbg_col_ok;
 wire dbg_row2 = overlay_y >= 8'd24 && overlay_y < 8'd40 && dbg_col_ok;
-wire dbg_in_box = dbg_row1 | dbg_row2;
-wire dbg_val = dbg_row1 ? dbg_bits[dbg_idx] : dbg_bits2[dbg_idx];
+`ifdef DDR3_HYB
+// Row 3: first ROM read address after load (word address bits 15:0), row 4: the data it returned,
+// row 5: the most recent ROM read address
+reg [15:0] dbg_vec = 16'd0;   // first read data
+reg [15:0] dbg_wr  = 16'd0;   // first read address
+reg [15:0] dbg_wd  = 16'd0;   // last read address
+reg dbg_first = 1'b0, dbg_firstpend = 1'b0;
+always @(posedge mclk) begin
+    if (!loaded) begin dbg_first <= 1'b0; dbg_firstpend <= 1'b0; end
+    if (loaded && rom_req != rom_req_q && !rom_we) begin
+        dbg_wd <= rom_addr_sd[16:1];
+        if (!dbg_first) begin dbg_first <= 1'b1; dbg_firstpend <= 1'b1; dbg_wr <= rom_addr_sd[16:1]; end
+    end
+    if (dbg_firstpend && rom_req == rom_req_ack) begin dbg_firstpend <= 1'b0; dbg_vec <= rom_word; end
+end
+wire [7:0] dbg_x3 = overlay_x - 8'd4;
+wire [3:0] dbg_i3 = dbg_x3 / 8'd12;
+wire dbg_row3_only = overlay_y >= 8'd44 && overlay_y < 8'd60 && overlay_x >= 8'd4 && dbg_x3 < 8'd192 && (dbg_x3 % 8'd12) < 8'd10;
+wire dbg_row4 = overlay_y >= 8'd64 && overlay_y < 8'd80 && overlay_x >= 8'd4 && dbg_x3 < 8'd192 && (dbg_x3 % 8'd12) < 8'd10;
+wire dbg_row5 = overlay_y >= 8'd84 && overlay_y < 8'd100 && overlay_x >= 8'd4 && dbg_x3 < 8'd192 && (dbg_x3 % 8'd12) < 8'd10;
+wire dbg_row6 = overlay_y >= 8'd104 && overlay_y < 8'd120 && overlay_x >= 8'd4 && dbg_x3 < 8'd192 && (dbg_x3 % 8'd12) < 8'd10;
+wire dbg_row7 = overlay_y >= 8'd124 && overlay_y < 8'd140 && overlay_x >= 8'd4 && dbg_x3 < 8'd192 && (dbg_x3 % 8'd12) < 8'd10;
+wire [15:0] dbg_r6 = {bist_done, bist_err[6:0], bist_cal};
+wire dbg_row3 = dbg_row3_only | dbg_row4 | dbg_row5 | dbg_row6 | dbg_row7;
+wire dbg_val3 = dbg_row7 ? bist_bad[4'd15 - dbg_i3] : dbg_row6 ? dbg_r6[4'd15 - dbg_i3] : dbg_row5 ? dbg_wd[4'd15 - dbg_i3] : dbg_row4 ? dbg_vec[4'd15 - dbg_i3] : dbg_wr[4'd15 - dbg_i3];
+`else
+wire dbg_row3 = 1'b0;
+wire dbg_val3 = 1'b0;
+`endif
+wire dbg_in_box = dbg_row1 | dbg_row2 | dbg_row3;
+wire dbg_val = dbg_row3 ? dbg_val3 : dbg_row1 ? dbg_bits[dbg_idx] : dbg_bits2[dbg_idx];
 assign overlay       = overlay_c | dbg_in_box;
 assign overlay_color = dbg_in_box ? (dbg_val ? 15'h03E0 : 15'h7C00) : overlay_color_c;
 `else

@@ -100,7 +100,13 @@ module sdram_snes_ddr3
     output            refreshing,
     output     [23:0] total_refresh,
 
-    output wire       ready
+    output wire       ready,
+
+    // built-in DDR3 self test (static after it finishes; sampled by the debug overlay)
+    output reg        bist_done,
+    output reg  [7:0] bist_err,
+    output reg [15:0] bist_bad,
+    output      [7:0] bist_cal
 );
 
 // ---------------------------------------------------------------- SDRAM: ARAM and VRAM
@@ -172,13 +178,19 @@ reg [3:0] req_a, req_b;
 wire [3:0] req_in = {rv_req, bsram_req, wram_req, rom_req};
 always @(posedge pclk) begin req_a <= req_in; req_b <= req_a; end
 reg [3:0] ack;                  // acknowledged toggles (pclk domain)
+assign bist_cal = {rclksel, rclkpos, wl_done, rc_done, init_done};
 
 // pclk-domain ack toggles; the data registers settle before these change
 reg rom_ack_p = 1'b0, wram_ack_p = 1'b0, bsram_ack_p = 1'b0, rv_ack_p = 1'b0;
 
 // ---------------------------------------------------------------- arbiter
-localparam S_WAIT = 3'd0, S_ISSUE = 3'd1, S_RUN = 3'd2, S_REF = 3'd3, S_ACK = 3'd4, S_MUX = 3'd5;
-reg [2:0] st = S_WAIT;
+localparam S_WAIT = 4'd0, S_ISSUE = 4'd1, S_RUN = 4'd2, S_REF = 4'd3, S_ACK = 4'd4, S_MUX = 4'd5,
+           S_BW = 4'd6, S_BWW = 4'd7, S_BR = 4'd8, S_BRW = 4'd9, S_BCMP = 4'd10;
+reg [3:0] st = S_WAIT;
+reg [8:0] bi = 9'd0;                 // self test word index (0..255 write, 256..511 read)
+wire [15:0] bpat = {bi[7:0] ^ 8'h5A, bi[7:0] + 8'h3C};
+reg bphase = 1'b0;
+initial begin bist_done = 1'b0; bist_err = 8'd0; bist_bad = 16'd0; end
 reg [1:0] ch;
 reg [1:0] rr = 2'd0;
 reg [9:0] rtimer = 10'd0;
@@ -250,7 +262,7 @@ always @(posedge pclk) begin
     wr <= 1'b0; rd <= 1'b0; refresh <= 1'b0;
     if (!ddr_resetn) begin
         settle <= 2'd0; st <= S_WAIT; ack <= req_b; rtimer <= 10'd0; refresh_due <= 1'b0; init_done <= 1'b0;
-        be <= 2'b11;
+        be <= 2'b11; bphase <= 1'b0; bi <= 9'd0; bist_done <= 1'b0; bist_err <= 8'd0; bist_bad <= 16'd0;
         rom_ack_p <= 1'b0; wram_ack_p <= 1'b0; bsram_ack_p <= 1'b0; rv_ack_p <= 1'b0;
     end else begin
         if (settle != 2'd0) settle <= settle - 2'd1;
@@ -261,6 +273,8 @@ always @(posedge pclk) begin
             if (refresh_due) begin
                 refresh <= 1'b1; refresh_due <= 1'b0; rtimer <= 10'd0;
                 st <= S_REF; age <= 8'd0;
+            end else if (!bist_done && wl_done && rc_done) begin
+                st <= (bi[8]) ? S_BR : S_BW;
             end else if (found && wl_done && rc_done) begin
                 ch <= pick; rr <= pick + 2'd1;
                 st <= S_MUX;
@@ -284,7 +298,18 @@ always @(posedge pclk) begin
             if (is_rd && data_ready) begin got <= 1'b1; rdat <= dout; end
             if (age >= 8'd1 && !busy && (!is_rd || got)) st <= S_ACK;
         end
-        S_ACK: begin
+        S_ACK: if (bphase) begin
+            settle <= 2'd2; be <= 2'b11; bphase <= 1'b0;
+            if (is_rd) begin
+                if (rdat != bpat) begin
+                    if (bist_err != 8'hFF) bist_err <= bist_err + 8'd1;
+                    bist_bad <= bist_bad | (rdat ^ bpat);   // which bits ever differ
+                end
+                if (bi == 9'h1FF) bist_done <= 1'b1;
+            end
+            bi <= bi + 9'd1;
+            st <= S_WAIT;
+        end else begin
             settle <= 2'd2;
             be <= 2'b11;
             ack[ch] <= req_b[ch];
@@ -295,6 +320,14 @@ always @(posedge pclk) begin
                 default: begin rv_dout <= rdat; rv_ack_p <= req_b[3]; end
             endcase
             st <= S_WAIT;
+        end
+        S_BW: begin  // self test: write pattern word bi[7:0] at test region (bank 7)
+            addr <= {3'd7, 15'd0, 8'd0} | {18'd0, bi[7:0]}; din <= bpat; be <= 2'b11; is_rd <= 1'b0; bphase <= 1'b1;
+            st <= S_ISSUE;
+        end
+        S_BR: begin
+            addr <= {3'd7, 15'd0, 8'd0} | {18'd0, bi[7:0]}; is_rd <= 1'b1; bphase <= 1'b1;
+            st <= S_ISSUE;
         end
         default: st <= S_WAIT;
         endcase
