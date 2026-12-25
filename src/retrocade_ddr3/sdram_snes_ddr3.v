@@ -106,7 +106,10 @@ module sdram_snes_ddr3
     output reg        bist_done,
     output reg  [7:0] bist_err,
     output reg [15:0] bist_bad,
-    output      [7:0] bist_cal
+    output      [7:0] bist_cal,
+    output      [7:0] bist_wstep,
+    output reg [15:0] bist_g0,
+    output reg [15:0] bist_g1
 );
 
 // ---------------------------------------------------------------- SDRAM: ARAM and VRAM
@@ -178,6 +181,7 @@ reg [3:0] req_a, req_b;
 wire [3:0] req_in = {rv_req, bsram_req, wram_req, rom_req};
 always @(posedge pclk) begin req_a <= req_in; req_b <= req_a; end
 reg [3:0] ack;                  // acknowledged toggles (pclk domain)
+assign bist_wstep = wstep;
 assign bist_cal = {rclksel, rclkpos, wl_done, rc_done, init_done};
 
 // pclk-domain ack toggles; the data registers settle before these change
@@ -190,7 +194,7 @@ reg [3:0] st = S_WAIT;
 reg [8:0] bi = 9'd0;                 // self test word index (0..255 write, 256..511 read)
 wire [15:0] bpat = {bi[7:0] ^ 8'h5A, bi[7:0] + 8'h3C};
 reg bphase = 1'b0;
-initial begin bist_done = 1'b0; bist_err = 8'd0; bist_bad = 16'd0; end
+initial begin bist_g0 = 16'd0; bist_g1 = 16'd0; bist_done = 1'b0; bist_err = 8'd0; bist_bad = 16'd0; end
 reg [1:0] ch;
 reg [1:0] rr = 2'd0;
 reg [9:0] rtimer = 10'd0;
@@ -301,6 +305,8 @@ always @(posedge pclk) begin
         S_ACK: if (bphase) begin
             settle <= 2'd2; be <= 2'b11; bphase <= 1'b0;
             if (is_rd) begin
+                if (bi[7:0] == 8'd0) bist_g0 <= rdat;
+                if (bi[7:0] == 8'd1) bist_g1 <= rdat;
                 if (rdat != bpat) begin
                     if (bist_err != 8'hFF) bist_err <= bist_err + 8'd1;
                     bist_bad <= bist_bad | (rdat ^ bpat);   // which bits ever differ

@@ -16,10 +16,11 @@ create_clock -name clk_audio -period 20821.548822 -waveform {0 10410.774411} [ge
 create_clock -name mcu_clk -period 50 -waveform {0 25} [get_ports {mcu_clk}] -add
 
 // DDR3 controller clocks (nets from the rPLL inside sdram_snes_ddr3): pclk 99.56 MHz, fclk4 398.25 MHz
-create_clock -name ddr_pclk -period 10 -waveform {0 5} [get_nets {sdram/pclk}]
 create_clock -name ddr_fclk4 -period 2.5 -waveform {0 1.25} [get_nets {sdram/fclk4}]
+// pclk is the PLL CLKOUTD divide-by-4 of the same VCO clock: keep it related so pclk<->fclk4 paths are timed
+create_generated_clock -name ddr_pclk -source [get_nets {sdram/fclk4}] -master_clock ddr_fclk4 -divide_by 4 [get_nets {sdram/pclk}]
 
-set_clock_groups -asynchronous -group [get_clocks {sys_clk mclk fclk}] -group [get_clocks {hclk hclk5}] -group [get_clocks {clk_audio}] -group [get_clocks {ddr_pclk}] -group [get_clocks {ddr_fclk4}]
+set_clock_groups -asynchronous -group [get_clocks {sys_clk mclk fclk}] -group [get_clocks {hclk hclk5}] -group [get_clocks {clk_audio}] -group [get_clocks {ddr_pclk ddr_fclk4}]
 
 // Cycle-3 alignment: payloads have three fast clocks to reach SDRAM.
 set_multicycle_path 3 -setup -end -from [get_clocks {mclk}] -to [get_clocks {fclk}]
