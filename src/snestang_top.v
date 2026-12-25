@@ -557,7 +557,7 @@ always @(posedge mclk, negedge iosys_resetn) begin
 end
 
 wire ddr_stall;
-wire bist_done; wire [7:0] bist_err; wire [15:0] bist_bad; wire [7:0] bist_cal; wire [7:0] bist_wstep; wire [15:0] bist_g0, bist_g1;
+wire bist_done; wire [7:0] bist_err; wire [15:0] bist_bad; wire [7:0] bist_cal; wire [7:0] bist_wstep; wire [15:0] bist_g0, bist_g1; wire [31:0] sweep_ok;
 assign snes_enable = loaded && ~pause_snes_for_frame_sync && ~ddr_stall;
 
 wire sysclkf_ce, sysclkr_ce;
@@ -1032,7 +1032,7 @@ sdram_snes_ddr3 sdram(
     .DDR3_DQ(DDR3_DQ), .DDR3_DQS(DDR3_DQS), .DDR3_A(DDR3_A), .DDR3_BA(DDR3_BA),
     .DDR3_nWE(DDR3_nWE), .DDR3_nRAS(DDR3_nRAS), .DDR3_nCAS(DDR3_nCAS), .DDR3_CK(DDR3_CK),
     .DDR3_nRESET(DDR3_nRESET), .DDR3_CKE(DDR3_CKE), .DDR3_ODT(DDR3_ODT), .DDR3_DM(DDR3_DM),
-    .bist_done(bist_done), .bist_err(bist_err), .bist_bad(bist_bad), .bist_cal(bist_cal), .bist_wstep(bist_wstep), .bist_g0(bist_g0), .bist_g1(bist_g1),
+    .bist_done(bist_done), .bist_err(bist_err), .bist_bad(bist_bad), .bist_cal(bist_cal), .bist_wstep(bist_wstep), .bist_g0(bist_g0), .bist_g1(bist_g1), .sweep_ok(sweep_ok),
 `else
 sdram_snes sdram(
 `endif
@@ -1345,7 +1345,7 @@ wire dbg_row8 = overlay_y >= 8'd144 && overlay_y < 8'd160 && overlay_x >= 8'd4 &
 wire dbg_row9 = overlay_y >= 8'd164 && overlay_y < 8'd180 && overlay_x >= 8'd4 && dbg_x3 < 8'd192 && (dbg_x3 % 8'd12) < 8'd10;
 wire dbg_row10 = overlay_y >= 8'd184 && overlay_y < 8'd200 && overlay_x >= 8'd4 && dbg_x3 < 8'd192 && (dbg_x3 % 8'd12) < 8'd10;
 wire dbg_row3 = dbg_row3_only | dbg_row4 | dbg_row5 | dbg_row6 | dbg_row7 | dbg_row8 | dbg_row9 | dbg_row10;
-wire dbg_val3 = dbg_row10 ? bist_g1[4'd15 - dbg_i3] : dbg_row9 ? bist_g0[4'd15 - dbg_i3] : dbg_row8 ? dbg_wstep16[4'd15 - dbg_i3] : dbg_row7 ? bist_bad[4'd15 - dbg_i3] : dbg_row6 ? dbg_r6[4'd15 - dbg_i3] : dbg_row5 ? dbg_wd[4'd15 - dbg_i3] : dbg_row4 ? dbg_vec[4'd15 - dbg_i3] : dbg_wr[4'd15 - dbg_i3];
+wire dbg_val3 = dbg_row10 ? bist_g1[4'd15 - dbg_i3] : dbg_row9 ? bist_g0[4'd15 - dbg_i3] : dbg_row8 ? dbg_wstep16[4'd15 - dbg_i3] : dbg_row7 ? bist_bad[4'd15 - dbg_i3] : dbg_row6 ? dbg_r6[4'd15 - dbg_i3] : dbg_row5 ? dbg_wd[4'd15 - dbg_i3] : dbg_row4 ? sweep_ok[5'd15 - dbg_i3] : sweep_ok[5'd31 - dbg_i3];
 `else
 wire dbg_row3 = 1'b0;
 wire dbg_val3 = 1'b0;

@@ -109,7 +109,8 @@ module sdram_snes_ddr3
     output      [7:0] bist_cal,
     output      [7:0] bist_wstep,
     output reg [15:0] bist_g0,
-    output reg [15:0] bist_g1
+    output reg [15:0] bist_g1,
+    output reg [31:0] sweep_ok
 );
 
 // ---------------------------------------------------------------- SDRAM: ARAM and VRAM
@@ -168,6 +169,7 @@ ddr3_controller #(.ROW_WIDTH(13), .COL_WIDTH(10)) u_ddr3 (
     .din(din), .be(be), .dout128(dout128), .dout(dout), .data_ready(data_ready), .busy(busy),
     .write_level_done(wl_done), .wstep(wstep),
     .read_calib_done(rc_done), .rclkpos(rclkpos), .rclksel(rclksel),
+    .rc_ovr(rc_ovr), .rc_pos(sw[4:3]), .rc_sel(sw[2:0]),
     .debug(ddr_debug),
     .DDR3_nRESET(DDR3_nRESET), .DDR3_DQ(DDR3_DQ), .DDR3_DQS(DDR3_DQS), .DDR3_A(a13),
     .DDR3_BA(DDR3_BA), .DDR3_nCS(), .DDR3_nWE(DDR3_nWE), .DDR3_nRAS(DDR3_nRAS),
@@ -194,6 +196,10 @@ reg [3:0] st = S_WAIT;
 reg [8:0] bi = 9'd0;                 // self test word index (0..255 write, 256..511 read)
 wire [15:0] bpat = {bi[7:0] ^ 8'h5A, bi[7:0] + 8'h3C};
 reg bphase = 1'b0;
+reg [5:0] sw = 6'd0;                 // read-phase sweep index: 0..31 = {pos,sel} override, 32 = calibrated values
+reg sw_bad = 1'b0;
+wire rc_ovr = !sw[5] && !bist_done;
+initial sweep_ok = 32'd0;
 initial begin bist_g0 = 16'd0; bist_g1 = 16'd0; bist_done = 1'b0; bist_err = 8'd0; bist_bad = 16'd0; end
 reg [1:0] ch;
 reg [1:0] rr = 2'd0;
@@ -266,7 +272,7 @@ always @(posedge pclk) begin
     wr <= 1'b0; rd <= 1'b0; refresh <= 1'b0;
     if (!ddr_resetn) begin
         settle <= 2'd0; st <= S_WAIT; ack <= req_b; rtimer <= 10'd0; refresh_due <= 1'b0; init_done <= 1'b0;
-        be <= 2'b11; bphase <= 1'b0; bi <= 9'd0; bist_done <= 1'b0; bist_err <= 8'd0; bist_bad <= 16'd0;
+        be <= 2'b11; bphase <= 1'b0; bi <= 9'd0; sw <= 6'd0; sw_bad <= 1'b0; sweep_ok <= 32'd0; bist_done <= 1'b0; bist_err <= 8'd0; bist_bad <= 16'd0;
         rom_ack_p <= 1'b0; wram_ack_p <= 1'b0; bsram_ack_p <= 1'b0; rv_ack_p <= 1'b0;
     end else begin
         if (settle != 2'd0) settle <= settle - 2'd1;
@@ -308,12 +314,20 @@ always @(posedge pclk) begin
                 if (bi[7:0] == 8'd0) bist_g0 <= rdat;
                 if (bi[7:0] == 8'd1) bist_g1 <= rdat;
                 if (rdat != bpat) begin
-                    if (bist_err != 8'hFF) bist_err <= bist_err + 8'd1;
-                    bist_bad <= bist_bad | (rdat ^ bpat);   // which bits ever differ
+                    if (sw[5]) begin
+                        if (bist_err != 8'hFF) bist_err <= bist_err + 8'd1;
+                        bist_bad <= bist_bad | (rdat ^ bpat);   // which bits ever differ
+                    end else sw_bad <= 1'b1;
                 end
-                if (bi == 9'h1FF) bist_done <= 1'b1;
+                if (bi == 9'h1FF) begin
+                    if (sw[5]) bist_done <= 1'b1;
+                    else begin
+                        sweep_ok[sw[4:0]] <= !(sw_bad || rdat != bpat);
+                        sw_bad <= 1'b0; sw <= sw + 6'd1;
+                    end
+                end
             end
-            bi <= bi + 9'd1;
+            bi <= (bi == 9'h1FF && !sw[5]) ? 9'd256 : bi + 9'd1;
             st <= S_WAIT;
         end else begin
             settle <= 2'd2;

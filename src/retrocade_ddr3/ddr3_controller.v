@@ -84,8 +84,11 @@ module ddr3_controller
     // Increment rclkpos/rclksel, send a BL8 read command, and once a rburst
     // pulse is detected, then we have read calibration.
     output            read_calib_done,  // 1: read calibration successful
-    output reg  [1:0] rclkpos,      // cycle value for read clock (0-3), 2 bits for each DQS
-    output reg  [2:0] rclksel,      // phase value for read clock (0-7), 3 bits for each DQS
+    output      [1:0] rclkpos,      // cycle value for read clock (0-3), 2 bits for each DQS
+    output      [2:0] rclksel,      // phase value for read clock (0-7), 3 bits for each DQS
+    input             rc_ovr,       // 1: use rc_pos/rc_sel instead of the calibrated values (diagnostic sweep)
+    input       [1:0] rc_pos,
+    input       [2:0] rc_sel,
     
     output [63:0] debug
 );
@@ -222,6 +225,10 @@ localparam WLEVEL_COUNT=2;
 localparam RCALIB_COUNT=2;
 `else
 localparam WLEVEL_COUNT=1;          // test this many times before a wstep passes write leveling
+reg [1:0] rclkpos_c;
+reg [2:0] rclksel_c;
+assign rclkpos = rc_ovr ? rc_pos : rclkpos_c;
+assign rclksel = rc_ovr ? rc_sel : rclksel_c;
 localparam RCALIB_COUNT=8;          // test this many times before rclkpos/rclksel passes read calib
 `endif
 
@@ -521,9 +528,9 @@ always @(posedge pclk) begin
             // in simulation the final rclkpos=2, rclksel=0 for DDR3-800
             //                         rclkpos=1, rclksel=1 for DDR3-1066
     `ifdef DDR3_800
-            rclkpos <= 2'd1; rclksel <= 3'd6;
+            rclkpos_c <= 2'd1; rclksel_c <= 3'd6;
     `else
-            rclkpos <= 2'd1; rclksel <= 3'd0;
+            rclkpos_c <= 2'd1; rclksel_c <= 3'd0;
     `endif
 `endif
         end
@@ -537,8 +544,8 @@ always @(posedge pclk) begin
         end
         {READ_CALIB, FIVEB'(RCD/4+10)}: begin   // Allow 10 cycles for rburst signal
             if (rburst_seen != 2'b11) begin
-                rclksel <= rclksel + 3'b1;
-                rclkpos <= rclksel == 3'd7 ? rclkpos + 2'b1 : rclkpos;
+                rclksel_c <= rclksel_c + 3'b1;
+                rclkpos_c <= rclksel_c == 3'd7 ? rclkpos_c + 2'b1 : rclkpos_c;
                 rcalib_cnt <= 0;
                 cycle <= FIVEB'(RCD/4);         // loop
             end else begin
@@ -577,7 +584,7 @@ always @(posedge pclk) begin
         tick <= 0;
         cycle <= 0;
         wlevel_cnt <= 0; wlevel_done <= 2'b0; wstep <= 0;
-        rcalib_cnt <= 0; rcalib_done <= 0; rclkpos <= 0; rclksel <= 0;
+        rcalib_cnt <= 0; rcalib_done <= 0; rclkpos_c <= 0; rclksel_c <= 0;
         resetn_delay <= 1'b0;       // cause extra 200us reset for DDR3
         state <= RST_WAIT;
   end
