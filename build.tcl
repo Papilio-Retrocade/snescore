@@ -121,6 +121,31 @@ if {$dev eq "nano20k"} {
     add_file -type verilog "src/mistle/sdcmd_ctrl.v"
     add_file "src/mistle/snes_xml.hex"
     set_option -output_base_name snestang_${dev}
+} elseif {$dev eq "retrocade_ddr3"} {
+    # Fit test: Retrocade with the Tang Primer module DDR3 in place of the carrier SDRAM (not a working core)
+    set_device GW2A-LV18PG256C8/I7 -device_version C
+    add_file "src/retrocade_ddr3/config.vh"
+    add_file -type vhdl "src/retrocade_ddr3/config.vhd"
+    add_file -type verilog "src/snestang_top.v"
+    add_file -type cst "src/retrocade_ddr3/snestang.cst"
+    add_file -type verilog "src/snes2hdmi.v"
+    add_file -type verilog "src/retrocade/gowin_pll_hdmi.v"
+    add_file -type verilog "src/retrocade/gowin_pll_snes.v"
+    add_file -type verilog "src/retrocade_ddr3/sdram_snes_ddr3.v"
+    add_file -type verilog "src/retrocade_ddr3/ddr3_controller.v"
+    add_file -type verilog "src/retrocade_ddr3/ddr3_rpll.v"
+    add_file -type verilog "src/retrocade_ddr3/ddr3_fit_placeholder.v"
+    add_file -type verilog "src/mistle/companion.v"
+    add_file -type verilog "src/mistle/mcu_spi.v"
+    add_file -type verilog "src/mistle/sysctrl.v"
+    add_file -type verilog "src/mistle/hid.v"
+    add_file -type verilog "src/mistle/osd_u8g2.v"
+    add_file -type verilog "src/mistle/sd_card.v"
+    add_file -type verilog "src/retrocade/sector_dpram.v"
+    add_file -type verilog "src/mistle/sd_rw.v"
+    add_file -type verilog "src/mistle/sdcmd_ctrl.v"
+    add_file "src/mistle/snes_xml.hex"
+    set_option -output_base_name snestang_${dev}
 } elseif {$dev eq "mega60k"} {
     set_device GW5AT-LV60PG484AC1/I0 -device_version B
     if {$controller eq "snes"} {
@@ -296,6 +321,8 @@ if {$dev eq "nano20k"} {
     add_file -type sdc "src/mistle_nano20k/snestang.sdc"
 } elseif {$dev eq "retrocade"} {
     add_file -type sdc "src/retrocade/snestang.sdc"
+} elseif {$dev eq "retrocade_ddr3"} {
+    add_file -type sdc "src/retrocade_ddr3/snestang.sdc"
 } elseif {$controller eq "mistle"} {
     add_file -type sdc "src/snestang_mistle.sdc"
 } else {
@@ -321,7 +348,7 @@ run all
 
 # Retrocade: fail the build if any port was left without an IO_LOC. Gowin would
 # put it on an arbitrary pin (e.g. the module's DDR3 control lines).
-if {$dev eq "retrocade"} {
+if {$dev eq "retrocade" || $dev eq "retrocade_ddr3"} {
     if {[info exists ::env(CHECK_PINS)]} {
         set check_pins $::env(CHECK_PINS)
     } else {

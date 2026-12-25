@@ -169,7 +169,22 @@ module snestang_top #(
     input flash_spi_clk_ts,
 `endif
 
-`ifndef VERILATOR
+`ifdef DDR3_FIT
+    // Fit test: Tang Primer 20K module DDR3 instead of the carrier SDRAM
+    inout  [15:0] DDR3_DQ,
+    inout  [1:0]  DDR3_DQS,
+    output [13:0] DDR3_A,
+    output [2:0]  DDR3_BA,
+    output DDR3_nWE,
+    output DDR3_nRAS,
+    output DDR3_nCAS,
+    output DDR3_CK,
+    output DDR3_nRESET,
+    output DDR3_CKE,
+    output DDR3_ODT,
+    output [1:0] DDR3_DM
+`elsif VERILATOR
+`else
     // SDRAM
     output O_sdram_clk,
     output O_sdram_cke,
@@ -223,7 +238,9 @@ wire hclk /* synthesis syn_keep = 1 */;
 // Board-specific 60 MHz USB clock. Supply it from a PLL when USB HID is enabled.
 wire uclk /* synthesis syn_keep = 1 */;
 
+`ifndef DDR3_FIT
 assign O_sdram_clk = fclk_p;
+`endif
 
 wire pause;
 
@@ -970,6 +987,15 @@ always @(posedge mclk) begin
     end
 end
 
+`ifdef DDR3_FIT
+sdram_snes_ddr3 sdram(
+    .clk27(sys_clk), .clk(fclk), .mclk(mclk), .clkref(DOT_CLK_CE), .resetn(sdram_resetn), .ready(sdram_ready), .refreshing(sdram_refreshing),
+
+    // DDR3 pins (module)
+    .DDR3_DQ(DDR3_DQ), .DDR3_DQS(DDR3_DQS), .DDR3_A(DDR3_A), .DDR3_BA(DDR3_BA),
+    .DDR3_nWE(DDR3_nWE), .DDR3_nRAS(DDR3_nRAS), .DDR3_nCAS(DDR3_nCAS), .DDR3_CK(DDR3_CK),
+    .DDR3_nRESET(DDR3_nRESET), .DDR3_CKE(DDR3_CKE), .DDR3_ODT(DDR3_ODT), .DDR3_DM(DDR3_DM),
+`else
 sdram_snes sdram(
     .clk(fclk), .mclk(mclk), .clkref(DOT_CLK_CE), .resetn(sdram_resetn), .ready(sdram_ready), .refreshing(sdram_refreshing),
 
@@ -977,6 +1003,7 @@ sdram_snes sdram(
     .SDRAM_DQ(IO_sdram_dq), .SDRAM_A(O_sdram_addr), .SDRAM_BA(O_sdram_ba),
     .SDRAM_nCS(O_sdram_cs_n), .SDRAM_nWE(O_sdram_wen_n), .SDRAM_nRAS(O_sdram_ras_n),
     .SDRAM_nCAS(O_sdram_cas_n), .SDRAM_CKE(O_sdram_cke), .SDRAM_DQM(O_sdram_dqm),
+`endif
 
     // WRAM accesses
     .wram_addr(wram_addr_sd), .wram_din(wram_din), .wram_dout(wram_word),
