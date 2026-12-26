@@ -557,7 +557,7 @@ always @(posedge mclk, negedge iosys_resetn) begin
 end
 
 wire ddr_stall;
-wire bist_done; wire [7:0] bist_err; wire [15:0] bist_bad; wire [7:0] bist_cal; wire [7:0] bist_wstep; wire [15:0] bist_g0, bist_g1; wire [31:0] sweep_ok; wire [7:0] bist_off; wire [7:0] live_err; wire [15:0] live_cnt;
+wire bist_done; wire [7:0] bist_err; wire [15:0] bist_bad; wire [7:0] bist_cal; wire [7:0] bist_wstep; wire [15:0] bist_g0, bist_g1; wire [31:0] sweep_ok; wire [7:0] bist_off; wire [7:0] live_err; wire [1:0] mask_ok; wire [13:0] retry_cnt; wire [15:0] live_cnt;
 assign snes_enable = loaded && ~pause_snes_for_frame_sync && ~ddr_stall;
 
 wire sysclkf_ce, sysclkr_ce;
@@ -1032,7 +1032,7 @@ sdram_snes_ddr3 sdram(
     .DDR3_DQ(DDR3_DQ), .DDR3_DQS(DDR3_DQS), .DDR3_A(DDR3_A), .DDR3_BA(DDR3_BA),
     .DDR3_nWE(DDR3_nWE), .DDR3_nRAS(DDR3_nRAS), .DDR3_nCAS(DDR3_nCAS), .DDR3_CK(DDR3_CK),
     .DDR3_nRESET(DDR3_nRESET), .DDR3_CKE(DDR3_CKE), .DDR3_ODT(DDR3_ODT), .DDR3_DM(DDR3_DM),
-    .bist_done(bist_done), .bist_err(bist_err), .bist_bad(bist_bad), .bist_cal(bist_cal), .bist_wstep(bist_wstep), .bist_g0(bist_g0), .bist_g1(bist_g1), .sweep_ok(sweep_ok), .bist_off(bist_off), .live_err(live_err), .live_cnt(live_cnt),
+    .bist_done(bist_done), .bist_err(bist_err), .bist_bad(bist_bad), .bist_cal(bist_cal), .bist_wstep(bist_wstep), .bist_g0(bist_g0), .bist_g1(bist_g1), .sweep_ok(sweep_ok), .bist_off(bist_off), .live_err(live_err), .mask_ok(mask_ok), .retry_cnt(retry_cnt), .live_cnt(live_cnt),
 `else
 sdram_snes sdram(
 `endif
@@ -1097,10 +1097,12 @@ reg ddr_stall_r;
 always @(posedge mclk) begin
     if (~resetn) ddr_stall_r <= 1'b0;
     else ddr_stall_r <= (rom_rd && (rom_req != rom_req_ack || ROM_ADDR[22:1] != rom_addr_sd[22:1] || !rom_word_valid))
+`ifndef WRAM_SD
                      || (wram_rd && (wram_req != wram_req_ack || WRAM_ADDR[16:1] != wram_addr_sd[16:1] || !wram_word_valid))
+                     || (wram_wr && wram_req != wram_req_ack)
+`endif
                      || (bsram_rd && (bsram_req != bsram_req_ack || BSRAM_ADDR != bsram_addr_sd || !bsram_word_valid))
                      // a write that arrives while the previous DDR3 request is still open would be dropped
-                     || (wram_wr && wram_req != wram_req_ack)
                      || (bsram_wr && bsram_req != bsram_req_ack);
 end
 assign ddr_stall = ddr_stall_r;
@@ -1346,7 +1348,8 @@ wire dbg_row9 = overlay_y >= 8'd164 && overlay_y < 8'd180 && overlay_x >= 8'd4 &
 wire dbg_row10 = overlay_y >= 8'd184 && overlay_y < 8'd200 && overlay_x >= 8'd4 && dbg_x3 < 8'd192 && (dbg_x3 % 8'd12) < 8'd10;
 wire dbg_row3 = dbg_row3_only | dbg_row4 | dbg_row5 | dbg_row6 | dbg_row7 | dbg_row8 | dbg_row9 | dbg_row10;
 wire [15:0] dbg_live16 = {live_err, live_cnt[15:8]};
-wire dbg_val3 = dbg_row10 ? bist_g1[4'd15 - dbg_i3] : dbg_row9 ? bist_g0[4'd15 - dbg_i3] : dbg_row8 ? dbg_wstep16[4'd15 - dbg_i3] : dbg_row7 ? bist_bad[4'd15 - dbg_i3] : dbg_row6 ? dbg_r6[4'd15 - dbg_i3] : dbg_row5 ? dbg_wd[4'd15 - dbg_i3] : dbg_row4 ? sweep_ok[5'd15 - dbg_i3] : dbg_live16[4'd15 - dbg_i3];
+wire [15:0] dbg_r7 = {mask_ok, retry_cnt};
+wire dbg_val3 = dbg_row10 ? bist_g1[4'd15 - dbg_i3] : dbg_row9 ? bist_g0[4'd15 - dbg_i3] : dbg_row8 ? dbg_wstep16[4'd15 - dbg_i3] : dbg_row7 ? dbg_r7[4'd15 - dbg_i3] : dbg_row6 ? dbg_r6[4'd15 - dbg_i3] : dbg_row5 ? dbg_wd[4'd15 - dbg_i3] : dbg_row4 ? sweep_ok[5'd15 - dbg_i3] : dbg_live16[4'd15 - dbg_i3];
 `else
 wire dbg_row3 = 1'b0;
 wire dbg_val3 = 1'b0;

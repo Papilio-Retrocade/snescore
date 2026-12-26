@@ -51,9 +51,9 @@ module sdram_snes_ddr3
 
     input      [16:0] wram_addr,
     input       [7:0] wram_din,
-    output reg [15:0] wram_dout,
+    output [15:0] wram_dout,
     input             wram_req,
-    output reg        wram_req_ack,
+    output        wram_req_ack,
     input             wram_we,
 
     input      [19:0] bsram_addr,
@@ -112,12 +112,21 @@ module sdram_snes_ddr3
     output reg [15:0] bist_g1,
     output reg [31:0] sweep_ok,
     output [7:0] bist_off,
+    output reg [1:0] mask_ok,
+    output reg [13:0] retry_cnt,
     output reg [7:0] live_err,
     output reg [15:0] live_cnt
 );
 
 // ---------------------------------------------------------------- SDRAM: ARAM and VRAM
 wire sd_ready;
+reg [15:0] wram_dout_d; reg wram_ack_m;
+wire [15:0] sd_wram_dout; wire sd_wram_ack;
+`ifdef WRAM_SD
+assign wram_dout = sd_wram_dout; assign wram_req_ack = sd_wram_ack;
+`else
+assign wram_dout = wram_dout_d; assign wram_req_ack = wram_ack_m;
+`endif
 sdram_snes #(.FREQ(FREQ)) sd (
     .SDRAM_DQ(SDRAM_DQ), .SDRAM_A(SDRAM_A), .SDRAM_DQM(SDRAM_DQM), .SDRAM_BA(SDRAM_BA),
     .SDRAM_nCS(SDRAM_nCS), .SDRAM_nWE(SDRAM_nWE), .SDRAM_nRAS(SDRAM_nRAS), .SDRAM_nCAS(SDRAM_nCAS),
@@ -125,7 +134,11 @@ sdram_snes #(.FREQ(FREQ)) sd (
     .clk(clk), .mclk(mclk), .clkref(clkref), .resetn(resetn),
     .rom_addr(22'd0), .rom_din(16'd0), .rom_dout(), .rom_done(), .rom_gsu(1'b0), .rom_req(1'b0),
     .rom_req_ack(), .rom_we(1'b0), .rom_ds(2'b00),
+    `ifdef WRAM_SD
+    .wram_addr(wram_addr), .wram_din(wram_din), .wram_dout(sd_wram_dout), .wram_req(wram_req), .wram_req_ack(sd_wram_ack), .wram_we(wram_we),
+`else
     .wram_addr(17'd0), .wram_din(8'd0), .wram_dout(), .wram_req(1'b0), .wram_req_ack(), .wram_we(1'b0),
+`endif
     .bsram_addr(20'd0), .bsram_din(16'd0), .bsram_ds(2'b00), .bsram_dout(), .bsram_req(1'b0),
     .bsram_req_ack(), .bsram_done(), .bsram_we(1'b0), .bsram_gsu(1'b0),
     .aram_addr(aram_addr), .aram_din(aram_din), .aram_dout(aram_dout), .aram_req(aram_req),
@@ -186,7 +199,11 @@ ddr3_controller #(.ROW_WIDTH(13), .COL_WIDTH(10)) u_ddr3 (
 // ---------------------------------------------------------------- request synchronizers
 // channels: 0 ROM, 1 WRAM, 2 BSRAM, 3 RV
 reg [3:0] req_a, req_b;
+`ifdef WRAM_SD
+wire [3:0] req_in = {rv_req, bsram_req, 1'b0, rom_req};
+`else
 wire [3:0] req_in = {rv_req, bsram_req, wram_req, rom_req};
+`endif
 always @(posedge pclk) begin req_a <= req_in; req_b <= req_a; end
 reg [3:0] ack;                  // acknowledged toggles (pclk domain)
 assign bist_wstep = wstep;
@@ -196,7 +213,7 @@ assign bist_cal = {rclksel, rclkpos, wl_done, rc_done, init_done};
 reg rom_ack_p = 1'b0, wram_ack_p = 1'b0, bsram_ack_p = 1'b0, rv_ack_p = 1'b0;
 
 // ---------------------------------------------------------------- arbiter
-localparam S_LR = 4'd11, S_PICK = 4'd12;
+localparam S_MT = 4'd13, S_VER = 4'd14, S_LR = 4'd11, S_PICK = 4'd12;
 localparam S_WAIT = 4'd0, S_ISSUE = 4'd1, S_RUN = 4'd2, S_REF = 4'd3, S_ACK = 4'd4, S_MUX = 4'd5,
            S_BW = 4'd6, S_BWW = 4'd7, S_BR = 4'd8, S_BRW = 4'd9, S_BCMP = 4'd10;
 reg [3:0] st = S_WAIT;
@@ -205,8 +222,10 @@ wire [15:0] bpat = {bi[7:0] ^ 8'h5A, bi[7:0] + 8'h3C};
 reg bphase = 1'b0;
 reg [5:0] sw = 6'd0;                 // read-phase sweep index: 0..31 = {pos,sel} override, 32 = calibrated values
 reg sw_bad = 1'b0; reg sweep_fin = 1'b0;
-reg live = 1'b0; reg lc_due = 1'b0; reg [7:0] lc = 8'd0; reg [8:0] lc_t = 9'd0;
-initial begin live_err = 8'd0; live_cnt = 16'd0; end
+reg [15:0] rdat_a = 16'd0; reg vr_have = 1'b0; reg [2:0] vr_n = 3'd0;
+reg [7:0] gap = 8'd0;
+reg mtp = 1'b0; reg [2:0] mt = 3'd0; reg live = 1'b0; reg lc_due = 1'b0; reg [7:0] lc = 8'd0; reg [8:0] lc_t = 9'd0;
+initial begin retry_cnt = 14'd0; mask_ok = 2'd0; live_err = 8'd0; live_cnt = 16'd0; end
 reg [5:0] pk = 6'd0; reg [5:0] run = 6'd0, best = 6'd0, bstart = 6'd0, rstart = 6'd0;
 wire [7:0] sw_off = ({3'b000, sw[4:0]} - 8'd16) << 1;      // -32..+30 steps of ~0.025 ns
 assign dll_off = sw[5] ? final_off : sw_off;
@@ -283,10 +302,11 @@ always @(posedge pclk) begin
     wr <= 1'b0; rd <= 1'b0; refresh <= 1'b0;
     if (!ddr_resetn) begin
         settle <= 2'd0; st <= S_WAIT; ack <= req_b; rtimer <= 10'd0; refresh_due <= 1'b0; init_done <= 1'b0;
-        be <= 2'b11; bphase <= 1'b0; bi <= 9'd0; sw <= 6'd0; sw_bad <= 1'b0; sweep_fin <= 1'b0; final_off <= 8'd0; pk <= 6'd0; run <= 6'd0; best <= 6'd0; bstart <= 6'd0; rstart <= 6'd0; live <= 1'b0; lc_due <= 1'b0; lc <= 8'd0; lc_t <= 9'd0; live_err <= 8'd0; live_cnt <= 16'd0; sweep_ok <= 32'd0; bist_done <= 1'b0; bist_err <= 8'd0; bist_bad <= 16'd0;
+        be <= 2'b11; bphase <= 1'b0; bi <= 9'd0; sw <= 6'd0; sw_bad <= 1'b0; sweep_fin <= 1'b0; final_off <= 8'd0; pk <= 6'd0; run <= 6'd0; best <= 6'd0; bstart <= 6'd0; rstart <= 6'd0; gap <= 8'd0; live <= 1'b0; vr_have <= 1'b0; vr_n <= 3'd0; retry_cnt <= 14'd0; mtp <= 1'b0; mt <= 3'd0; mask_ok <= 2'd0; lc_due <= 1'b0; lc <= 8'd0; lc_t <= 9'd0; live_err <= 8'd0; live_cnt <= 16'd0; sweep_ok <= 32'd0; bist_done <= 1'b0; bist_err <= 8'd0; bist_bad <= 16'd0;
         rom_ack_p <= 1'b0; wram_ack_p <= 1'b0; bsram_ack_p <= 1'b0; rv_ack_p <= 1'b0;
     end else begin
         if (settle != 2'd0) settle <= settle - 2'd1;
+        if (gap != 8'd0) gap <= gap - 8'd1;
         lc_t <= lc_t + 9'd1; if (lc_t == 9'd511) lc_due <= 1'b1;
         if (rtimer == 10'd700) refresh_due <= 1'b1; else rtimer <= rtimer + 10'd1;
         case (st)
@@ -297,11 +317,13 @@ always @(posedge pclk) begin
                 st <= S_REF; age <= 8'd0;
             end else if (!bist_done && wl_done && rc_done && sw == 6'd31 && sweep_fin) begin
                 st <= S_PICK;
-            end else if (!bist_done && wl_done && rc_done) begin
+            end else if (!bist_done && wl_done && rc_done && gap == 8'd0) begin
                 st <= (bi[8]) ? S_BR : S_BW;
             end else if (found && wl_done && rc_done) begin
                 ch <= pick; rr <= pick + 2'd1;
                 st <= S_MUX;
+            end else if (bist_done && mt != 3'd5) begin
+                st <= S_MT;
             end else if (bist_done && lc_due) begin
                 lc_due <= 1'b0; st <= S_LR;
             end
@@ -322,7 +344,7 @@ always @(posedge pclk) begin
         S_RUN: begin
             age <= age + 8'd1;
             if (is_rd && data_ready) begin got <= 1'b1; rdat <= dout; end
-            if (age >= 8'd1 && !busy && (!is_rd || got)) st <= S_ACK;
+            if (age >= 8'd1 && !busy && (!is_rd || got)) st <= (is_rd && !live && !mtp && !bphase) ? S_VER : S_ACK;
         end
         S_PICK: begin  // longest run of passing offsets -> centre
             if (pk < 6'd32) begin
@@ -333,23 +355,48 @@ always @(posedge pclk) begin
                 end else run <= 6'd0;
                 pk <= pk + 6'd1;
             end else begin
-                final_off <= ({3'b000, bstart[4:0]} + {4'b0000, best[4:1]} - 8'd16) << 1;
+                final_off <= ({3'b000, bstart[4:0]} + {3'b000, best[5:1]} - 8'd16) << 1;
                 if (best == 6'd0) final_off <= 8'd0;
                 sw <= 6'd32; bi <= 9'd0; sweep_fin <= 1'b0; st <= S_WAIT;
             end
+        end
+        S_VER: begin  // verified read: accept when two consecutive reads agree (max 6 tries)
+            if (!vr_have) begin rdat_a <= rdat; vr_have <= 1'b1; st <= S_ISSUE; end
+            else if (rdat == rdat_a || vr_n == 3'd6) begin vr_have <= 1'b0; vr_n <= 3'd0; st <= S_ACK; end
+            else begin
+                rdat_a <= rdat; vr_n <= vr_n + 3'd1; st <= S_ISSUE;
+                if (retry_cnt != 14'h3FFF) retry_cnt <= retry_cnt + 14'd1;
+            end
+        end
+        S_MT: begin  // byte-mask test at bank 7 word 0x100: full write, low-byte write, read, high-byte write, read
+            addr <= {3'd7, 15'd0, 8'h00} | 26'h100; mtp <= 1'b1; live <= 1'b0; bphase <= 1'b0;
+            case (mt)
+                3'd0: begin din <= 16'h1234; be <= 2'b11; is_rd <= 1'b0; end
+                3'd1: begin din <= 16'hABCD; be <= 2'b01; is_rd <= 1'b0; end
+                3'd2: begin be <= 2'b11; is_rd <= 1'b1; end
+                3'd3: begin din <= 16'h5678; be <= 2'b10; is_rd <= 1'b0; end
+                default: begin be <= 2'b11; is_rd <= 1'b1; end
+            endcase
+            st <= S_ISSUE;
         end
         S_LR: begin  // live check: read back one self-test word while the core runs
             addr <= {3'd7, 15'd0, 8'd0} | {18'd0, lc}; is_rd <= 1'b1; be <= 2'b11; live <= 1'b1; bphase <= 1'b0;
             st <= S_ISSUE;
         end
-        S_ACK: if (live) begin
+        S_ACK: if (mtp) begin
+            settle <= 2'd2; mtp <= 1'b0; be <= 2'b11;
+            if (mt == 3'd2) mask_ok[0] <= (rdat == 16'h12CD);
+            if (mt == 3'd4) mask_ok[1] <= (rdat == 16'h56CD);
+            mt <= mt + 3'd1;
+            st <= S_WAIT;
+        end else if (live) begin
             settle <= 2'd2; live <= 1'b0;
             if (rdat != {lc ^ 8'h5A, lc + 8'h3C} && live_err != 8'hFF) live_err <= live_err + 8'd1;
             if (live_cnt != 16'hFFFF) live_cnt <= live_cnt + 16'd1;
             lc <= lc + 8'd1;
             st <= S_WAIT;
         end else if (bphase) begin
-            settle <= 2'd2; be <= 2'b11; bphase <= 1'b0;
+            settle <= 2'd2; be <= 2'b11; bphase <= 1'b0; gap <= 8'd120;
             if (is_rd) begin
                 if (bi[7:0] == 8'd0) bist_g0 <= rdat;
                 if (bi[7:0] == 8'd1) bist_g1 <= rdat;
@@ -377,7 +424,7 @@ always @(posedge pclk) begin
             ack[ch] <= req_b[ch];
             case (ch)
                 2'd0: begin rom_dout <= rdat;   rom_ack_p <= req_b[0]; end
-                2'd1: begin wram_dout <= rdat;  wram_ack_p <= req_b[1]; end
+                2'd1: begin wram_dout_d <= rdat;  wram_ack_p <= req_b[1]; end
                 2'd2: begin bsram_dout <= rdat; bsram_ack_p <= req_b[2]; end
                 default: begin rv_dout <= rdat; rv_ack_p <= req_b[3]; end
             endcase
@@ -400,7 +447,7 @@ end
 reg [3:0] ack_s1 = 4'd0;
 always @(posedge mclk) begin
     ack_s1 <= {rv_ack_p, bsram_ack_p, wram_ack_p, rom_ack_p};
-    {rv_req_ack, bsram_req_ack, wram_req_ack, rom_req_ack} <= ack_s1;
+    {rv_req_ack, bsram_req_ack, wram_ack_m, rom_req_ack} <= ack_s1;
 end
 
 assign rom_done = 1'b0;
