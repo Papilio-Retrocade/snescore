@@ -25,6 +25,7 @@ package CPU_components is
             JPIO67 : out std_logic_vector(7 downto 6);
             REFRESH : out std_logic;
             SYSCLK : out std_logic;
+            SYSCLKF_PRE : out std_logic;
             SYSCLKF_CE : out std_logic;
             SYSCLKR_CE : out std_logic;
             HBLANK : in std_logic;

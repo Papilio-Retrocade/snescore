@@ -35,6 +35,7 @@ module SCPU (
     // Sys clock: \___/   \___/
     //            F   R   F   R
     output SYSCLK,
+    output SYSCLKF_PRE, // SYSCLKF_CE one clock ahead
     output SYSCLKF_CE,  // Falling edge of SNES sys clock, for CPU operations.
     output SYSCLKR_CE,  // Rising edge of SNES sys clock, for memory accesses.
 
@@ -329,6 +330,9 @@ assign P65_EN = ~DMA_ACTIVE & EN;
 
 assign SYSCLK = INT_CLK;
 assign SYSCLKF_CE = INT_CLKF_CE;
+// What INT_CLKF_CE will be after the next clock edge: lets a slow memory drop ENABLE for exactly the clock that would end the cycle.
+assign SYSCLKF_PRE = RST_N && ((DMA_ACTIVEr || ~ENABLE) ? (DMA_CLK_CNT != DMA_MID_CLOCK && DMA_CLK_CNT == DMA_LAST_CLOCK)
+                                                       : (CPU_ACTIVEr && P65_CLK_CNT != CPU_MID_CLOCK && P65_CLK_CNT >= CPU_LAST_CLOCK));
 assign SYSCLKR_CE = INT_CLKR_CE;
 
 assign DOT_CLK_CE_O = DOT_CLK_CE;

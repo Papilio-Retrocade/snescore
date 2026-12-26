@@ -39,6 +39,7 @@ module sdram_snes_ddr3only
     output reg [15:0] rom_dout,
     input             rom_req,
     output reg        rom_req_ack,
+    output reg        rom_soon,             // the ROM word is on its way: it will be there within 3 pclk
     input             rom_we,
     input       [1:0] rom_ds,
 
@@ -66,6 +67,7 @@ module sdram_snes_ddr3only
 
     // VRAM straight from the PPU logic, not from a register on mclk: the signals are taken 1 pclk before the mclk edge.
     input             vram_oe_n,
+    input             run,                  // the console's ENABLE
     input             vram_idle,        // the address is the CPU's, not a picture fetch: this access can wait
     input      [14:0] vram1_addr,
     input       [7:0] vram1_din,
@@ -385,7 +387,9 @@ reg [7:0] forced = 8'd0;
 reg dot_q = 1'b0;
 reg rom_done = 1'b0, wram_done = 1'b0, bsram_done = 1'b0;
 // The acks change two pclk before an mclk edge, never at one: mclk lags pclk by a few ns.
+reg [8:0] rsh = 9'd0;                   // the READ for the ROM, so many pclk ago
 always @(posedge pclk) if (mph == 2'd1) begin
+    rom_soon <= |rsh[8:6];
     rom_req_ack <= rom_done; wram_req_ack <= wram_done; bsram_req_ack <= bsram_done;
 end
 
@@ -398,7 +402,7 @@ reg vw1 = 1'b0, vw2 = 1'b0, vlw1 = 1'b0, vlw2 = 1'b0;
 // DMA data comes from the ROM or WRAM of the same bus cycle and may not be there yet when the write strobe starts: a write is
 // taken one mclk into its strobe or later, once no ROM or WRAM read is running (the data is at least 2 pclk old then). The strobe lasts 3 mclk at least.
 wire src_ok = rom_req == rom_req_ack && wram_req == wram_req_ack;
-reg vlost = 1'b0;                       // a write strobe ended before its write was taken
+reg vlost = 1'b0 /* synthesis syn_preserve = 1 */;                       // a write strobe ended before its write was taken
 reg vskip = 1'b0;
 reg vq1 = 1'b0, vq2 = 1'b0;             // strobe already seen one mclk ago
 reg vt1 = 1'b0, vt2 = 1'b0;             // the write of this strobe has been taken
@@ -409,13 +413,16 @@ wire [5:0] we = {alw, bsram_we, wram_we, rom_we, vlw2, vlw1};
 // after a write to VMADD, so it lets the reads of the audio RAM and the ROM go first. They come right behind every VRAM write.
 reg vlz = 1'b0, vhold = 1'b0;
 always @(posedge pclk) vhold <= vlz && (((p[5] || o[5]) && !we[5]) || ((p[2] || o[2]) && !we[2]));
+// Such a read that is still waiting for its ACT gives way to whatever comes next: the first fetch of a line must not wait behind it.
+wire vdrop = vhold && !o[0] && !o[1] && !(p[0] && vlw1) && !(p[1] && vlw2);
 wire v1n = vs && ((vrd && va1 != vl1) || (vw1 && !vt1));
 wire v2n = vs && ((vrd && va2 != vl2) || (vw2 && !vt2));
 always @(posedge pclk) begin
     vs <= 1'b0;
     // Nor in the mclk after a request: the next one is at least two away, and the free command slot is for the others.
     if (v1n || v2n) vskip <= 1'b1; else if (mph == 2'd3) vskip <= 1'b0;
-    if (mph == 2'd2 && !vskip && !p[0] && !p[1] && !((o[0] || o[1]) && wrt != 2'd0)) begin     // 1 pclk before the mclk edge, not while one waits
+    if (mph == 2'd2 && !vskip && ((!p[0] && !p[1]) || vdrop) && !((o[0] || o[1]) && (wrt != 2'd0 || vhold))) begin     // 1 pclk before the mclk edge, not while one waits:
+                                                                    // a write must not meet the open row of a read that is held back
         vs <= init_done; vrd <= !vram_oe_n; vlz <= vram_idle;
         va1 <= vram1_addr; vd1 <= vram1_din; vw1 <= !vram1_we_n && vq1 && src_ok;
         va2 <= vram2_addr; vd2 <= vram2_din; vw2 <= !vram2_we_n && vq2 && src_ok;
@@ -458,20 +465,29 @@ always @(posedge pclk) slot_near <= acnt <= 6'd4;
 wire wo_ok = wr_ok && !p[5] && !o[5] && !slot_near;
 
 
-// What the others would like to do, from registers only
+// What the others would like to do, from registers only: one grant per client. Audio RAM and ROM are the ones in a hurry: both ACTs
+// first, then the READs. An audio RAM write can wait for a ROM read.
+wire q_aa = p[5] && bz[5] && act_ok;
+wire q_ar = p[2] && bz[2] && act_ok;
+wire q_ra = o[5] && !we[5] && rd_ok;
+wire q_wa = o[5] && we[5] && wr_ok && !((p[2] || o[2]) && !we[2]);
+wire q_xr = o[2] && (we[2] ? wo_ok : rd_ok);
+wire q_xw = o[3] && (we[3] ? wo_ok : rd_ok);
+wire q_xb = o[4] && (we[4] ? wo_ok : rd_ok);
+wire q_aw = p[3] && bz[3] && act_ok;
+wire q_ab = p[4] && bz[4] && act_ok;
+wire n1 = !q_aa && !q_ar, n2 = n1 && !q_ra && !q_wa && !q_xr, n3 = n2 && !q_xw && !q_xb;
+wire oa_act = q_aa, oa_xfr = n1 && (q_ra || q_wa);
+wire or_act = !q_aa && q_ar, or_xfr = n1 && !q_ra && !q_wa && q_xr;
+wire ow_xfr = n2 && q_xw, ow_act = n3 && q_aw;
+wire ob_xfr = n2 && !q_xw && q_xb, ob_act = n3 && !q_aw && q_ab;
+wire g_a = oa_act || oa_xfr, g_r = or_act || or_xfr, g_w = ow_act || ow_xfr, g_b = ob_act || ob_xfr;
 reg [2:0] oop, oix;
 always @* begin
-    oop = NOP; oix = ROM;
-    // Audio RAM and ROM are the ones in a hurry: both ACTs first, then the READs. An audio RAM write can wait for a ROM read.
-    if      (p[5] && bz[5] && act_ok) begin oop = ACT; oix = ARAM; end
-    else if (p[2] && bz[2] && act_ok) begin oop = ACT; oix = ROM;  end
-    else if (o[5] && !we[5] && rd_ok) begin oop = RD;  oix = ARAM; end
-    else if (o[5] && we[5] && wr_ok && !((p[2] || o[2]) && !we[2])) begin oop = WR; oix = ARAM; end
-    else if (o[2] && (we[2] ? wo_ok : rd_ok)) begin oop = we[2] ? WR : RD; oix = ROM;  end
-    else if (o[3] && (we[3] ? wo_ok : rd_ok)) begin oop = we[3] ? WR : RD; oix = WRAM; end
-    else if (o[4] && (we[4] ? wo_ok : rd_ok)) begin oop = we[4] ? WR : RD; oix = BSR;  end
-    else if (p[3] && bz[3] && act_ok) begin oop = ACT; oix = WRAM; end
-    else if (p[4] && bz[4] && act_ok) begin oop = ACT; oix = BSR;  end
+    oop = (oa_act || or_act || ow_act || ob_act) ? ACT :
+          ((oa_xfr && we[5]) || (or_xfr && we[2]) || (ow_xfr && we[3]) || (ob_xfr && we[4])) ? WR :
+          (oa_xfr || or_xfr || ow_xfr || ob_xfr) ? RD : NOP;
+    oix = g_a ? ARAM : g_w ? WRAM : g_b ? BSR : ROM;
 end
 
 // Refresh: after the VRAM reads of this dot and early enough for those of the next one, with the requests of this CPU and APU
@@ -479,50 +495,65 @@ end
 reg [5:0] vid = 6'd0;                   // dots since the last VRAM read: from 32 on it is not the visible picture that reads
 always @(posedge pclk)
     if ((v1n && !vw1) || (v2n && !vw2)) vid <= 6'd0; else if (dcnt == 6'd1 && !vid[5]) vid <= vid + 6'd1;
+// A pause (a wait state, the frame sync) moves the console's requests but not these counters: no refresh from there to the start of the next
+// dot, unless the pause lasts (no game running).
+reg nrf = 1'b0;
+reg [7:0] pcnt = 8'd0;                  // mclk paused
+wire halt = mph != 2'd0 && !run;        // 2 pclk after the mclk edge at the earliest
+always @(posedge pclk) begin
+    if (halt) nrf <= 1'b1; else if (mph == 2'd1 && dcnt == 6'd2) nrf <= 1'b0;
+    if (mph == 2'd2) pcnt <= run ? 8'd0 : (&pcnt) ? pcnt : pcnt + 8'd1;
+end
 reg ref_win = 1'b0;                     // registered: looks one pclk ahead
 always @(posedge pclk)
-    ref_win <= (dcnt >= 6'd3 && dcnt <= 6'd8 || dcnt[5] || vid[5]) && (ccnt >= 6'd6 && ccnt <= 6'd19 || &ccnt) &&
+    ref_win <= (!(nrf || halt) || &pcnt) && (dcnt >= 6'd3 && dcnt <= 6'd8 || dcnt[5] || vid[5]) && (ccnt >= 6'd6 && ccnt <= 6'd19 || &ccnt) &&
                (acnt >= 6'd4 && acnt <= 6'd14 || &acnt);
 wire ref_force = owed >= 4'd7;
 wire ref_go = owed != 4'd0 && (ref_win || ref_force) && p == 6'd0 && o == 6'd0 && (&bz) && act_ok;
 
+// Right after the PPU signals were taken only a VRAM 1 request can go out: nothing but the operation depends on the comparison.
+// Both ACTs first: that way the banks are closed again just in time for a refresh before the next dot.
+wire k_a1 = p[0] && bz[0] && act_ok && !vhold;
+wire k_a2 = p[1] && bz[1] && act_ok && !vhold;
+wire k_x1 = o[0] && !vhold && (we[0] ? !rdt : rd_ok);
+wire k_x2 = o[1] && !vhold && (we[1] ? !rdt : rd_ok);
+wire k_v2 = !vs && !k_a1 && (k_a2 || !k_x1);        // of the two VRAM clients the second one
+wire k_any = vs || k_a1 || k_a2 || k_x1 || k_x2;
 always @* begin
     rop = oop; rix = oix;
-    // Right after the PPU signals were taken only a VRAM 1 request can go out: nothing but the operation depends on the comparison.
-    // Both ACTs first: that way the banks are closed again just in time for a refresh before the next dot.
     if (vs) begin rop = (v1n && bz[0] && act_ok) ? ACT : NOP; rix = V1; end
-    else if (p[0] && bz[0] && act_ok && !vhold) begin rop = ACT; rix = V1; end
-    else if (p[1] && bz[1] && act_ok && !vhold) begin rop = ACT; rix = V2; end
-    else if (o[0] && !vhold && (we[0] ? !rdt : rd_ok)) begin rop = we[0] ? WR : RD; rix = V1; end
-    else if (o[1] && !vhold && (we[1] ? !rdt : rd_ok)) begin rop = we[1] ? WR : RD; rix = V2; end
+    else if (k_a1) begin rop = ACT; rix = V1; end
+    else if (k_a2) begin rop = ACT; rix = V2; end
+    else if (k_x1) begin rop = we[0] ? WR : RD; rix = V1; end
+    else if (k_x2) begin rop = we[1] ? WR : RD; rix = V2; end
     else if (ref_go) rop = REF;
 end
 
-// Row, column, data and byte enables of each client
-reg [12:0] row; reg [9:0] ncol; reg [15:0] nwd; reg [1:0] nwb;
-always @* begin
-    case (rix)
-    V1:   begin row = {8'd0, vs ? va1[14:10] : vl1[14:10]}; ncol = vl1[9:0]; nwd = {vld1, vld1}; nwb = 2'b01; end
-    V2:   begin row = {8'd0, vl2[14:10]}; ncol = vl2[9:0]; nwd = {vld2, vld2}; nwb = 2'b10; end
-    WRAM: begin row = {7'd0, wram_addr[16:11]}; ncol = wram_addr[10:1]; nwd = {wram_din, wram_din}; nwb = {wram_addr[0], ~wram_addr[0]}; end
-    BSR:  begin row = {4'd0, bsram_addr[19:11]}; ncol = bsram_addr[10:1]; nwd = bsram_din; nwb = bsram_ds; end
-    ARAM: begin row = {8'd0, al[15:11]}; ncol = al[10:1]; nwd = {ald, ald}; nwb = {al[0], ~al[0]}; end
-    default: begin row = {1'b0, rom_addr[22:11]}; ncol = rom_addr[10:1]; nwd = rom_din; nwb = rom_ds; end
-    endcase
-end
+// Row, column, data and byte enables of each client. A client with its bank open gets the column, else the row: what goes out does not
+// wait for the operation, and without one it does not matter.
+wire [12:0] c1 = vs ? {8'd0, va1[14:10]} : o[0] ? {!we[0], 2'b01, vl1[9:0]} : {8'd0, vl1[14:10]};
+wire [12:0] c2 = o[1] ? {!we[1], 2'b01, vl2[9:0]} : {8'd0, vl2[14:10]};
+wire [12:0] cr = o[2] ? {!we[2], 2'b01, rom_addr[10:1]} : {1'b0, rom_addr[22:11]};
+wire [12:0] cw = o[3] ? {!we[3], 2'b01, wram_addr[10:1]} : {7'd0, wram_addr[16:11]};
+wire [12:0] cb = o[4] ? {!we[4], 2'b01, bsram_addr[10:1]} : {4'd0, bsram_addr[19:11]};
+wire [12:0] ca = o[5] ? {!we[5], 2'b01, al[10:1]} : {8'd0, al[15:11]};
+wire [30:0] xo = ({31{g_a}} & {ca, ald, ald, al[0], ~al[0]}) | ({31{g_r}} & {cr, rom_din, rom_ds}) |
+                 ({31{g_w}} & {cw, wram_din, wram_din, wram_addr[0], ~wram_addr[0]}) | ({31{g_b}} & {cb, bsram_din, bsram_ds});
+wire [30:0] xv = k_v2 ? {c2, vld2, vld2, 2'b10} : {c1, vld1, vld1, 2'b01};
+wire [30:0] xs = k_any ? xv : xo;
 
 always @* begin
     if (!init_done) begin
         op = bop; ba = bba; a = ba13; din = bdin; be = bbe; tag_v = btv; tag = ba13[2:0];
     end else begin
-        op = rop; ba = rix; tag = rix; tag_v = rop == RD; din = nwd; be = nwb;
-        a = rop == ACT ? row : {rop == RD, 2'b01, ncol};
+        op = rop; ba = rix; tag = rix; tag_v = rop == RD; {a, din, be} = xs;
     end
 end
 
 integer k;
 always @(posedge pclk) begin
     rs <= rom_req; ws <= wram_req; bsr <= bsram_req;
+    rsh <= {rsh[7:0], init_done && rop == RD && rix == ROM};
     if (mph == 2'd0) dot_q <= dot_clk;
     if (mph == 2'd0 && dot_clk && !dot_q) dcnt <= 6'd1; else if (!(&dcnt)) dcnt <= dcnt + 6'd1;
     if (mph == 2'd3 && sys_ce) ccnt <= 6'd0; else if (!(&ccnt)) ccnt <= ccnt + 6'd1;
@@ -594,6 +625,7 @@ reg [7:0] late_v = 8'd0, late_r = 8'd0, late_w = 8'd0, late_a = 8'd0, late_b = 8
 reg [5:0] age_v = 6'd0, age_r = 6'd0, age_w = 6'd0, age_a = 6'd0, max_v = 6'd0, max_r = 6'd0, max_w = 6'd0, max_a = 6'd0;
 wire dv = rv && (rg == V1 || rg == V2) && !vlz, dr = rv && rg == ROM, dw = rv && rg == WRAM, da = rv && rg == ARAM;
 reg clr = 1'b0;
+reg [7:0] lost_n = 8'd0;
 always @(posedge pclk) begin
     clr <= stat_clr;
     age_v <= (v1n | v2n) ? 6'd1 : (&age_v) ? age_v : age_v + 6'd1;
@@ -601,10 +633,11 @@ always @(posedge pclk) begin
     age_w <= (wram_req ^ ws) ? 6'd2 : (&age_w) ? age_w : age_w + 6'd1;
     age_a <= an ? 6'd1 : (&age_a) ? age_a : age_a + 6'd1;
     if (clr || !init_done) begin
-        late_v <= 8'd0; late_r <= 8'd0; late_w <= 8'd0; late_a <= 8'd0; max_v <= 6'd0; max_r <= 6'd0; max_w <= 6'd0; max_a <= 6'd0;
+        lost_n <= 8'd0; late_v <= 8'd0; late_r <= 8'd0; late_w <= 8'd0; late_a <= 8'd0; max_v <= 6'd0; max_r <= 6'd0; max_w <= 6'd0; max_a <= 6'd0;
     end else begin
         if (dv && age_v > max_v) max_v <= age_v;
-        if (((dv && age_v > 6'd11) || vlost) && !(&late_v)) late_v <= late_v + 8'd1;
+        if (vlost && !(&lost_n)) lost_n <= lost_n + 8'd1;
+        if (dv && age_v > 6'd11 && !(&late_v)) late_v <= late_v + 8'd1;
         if (dr) begin if (age_r > max_r) max_r <= age_r; if (age_r > 6'd17 && !(&late_r)) late_r <= late_r + 8'd1; end
         if (dw) begin if (age_w > max_w) max_w <= age_w; if (age_w > 6'd25 && !(&late_w)) late_w <= late_w + 8'd1; end
         if (da && age_a > max_a) max_a <= age_a;
@@ -642,7 +675,7 @@ always @(posedge pclk) dbg_rows <= {init_done, wr_early, stop_ph, attempts[3:0],
 assign dbg_done = init_done;
 always @(posedge pclk) dbg_rows <= {
     init_done, wr_early, stop_ph, attempts[3:0], forced,
-    2'd0, top_rc,
+    lost_n, 8'd0,
     top_rl, top_slot, 1'b0, topq,
     wstep,
     late_v, 2'd0, max_v, late_r, 2'd0, max_r, late_w, 2'd0, max_w, late_a, 2'd0, max_a };

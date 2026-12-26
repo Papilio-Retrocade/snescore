@@ -54,5 +54,7 @@ set_multicycle_path 2 -setup -end -from [get_clocks {ck}] -to [get_pins {sdram/u
 // DQS HOLD, driven from pclk: the same, for both byte lanes.
 set_multicycle_path 2 -setup -end -from [get_clocks {pclk}] -to [get_pins {sdram/u_ddr3/gen_dqs_controller[0].u_dqs/HOLD sdram/u_ddr3/gen_dqs_controller[1].u_dqs/HOLD}]
 // Static while the clock restarts; the SERDES reset is released while fclk is stopped.
+// A statistics flag for the overlay.
+set_false_path -to [get_regs {sdram/vlos*}]
 set_false_path -from [get_regs {sdram/stop_ph_*}]
 set_false_path -from [get_regs {sdram/u_ddr3/serdes_rst_*}]

@@ -46,3 +46,4 @@
 // `define DDR3_DUMP     // CPU jump history and pages of ROM and audio RAM on the overlay: see snestang_top.v
 // `define DDR3_BUS      // CPU bus trace around a crash on the overlay: see snestang_top.v
 // `define DDR3_ROMPAR   // ROM reads of the running game against the parity of the loaded words, on the overlay: see snestang_top.v
+// `define DDR3_WAITS    // wait states by cause on the overlay: see snestang_top.v

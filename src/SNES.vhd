@@ -31,6 +31,7 @@ entity SNES is
 		ROMSEL_N		: out std_logic;
 
 		SYSCLKF_CE	: out std_logic;
+		SYSCLKF_PRE	: out std_logic;		-- SYSCLKF_CE one MCLK ahead
 		SYSCLKR_CE	: out std_logic;
 		DOT_CLK_CE	: out std_logic;
 		SMP_CE_O	: out std_logic;		-- start of an ARAM access slot
@@ -252,6 +253,7 @@ begin
 		REFRESH		=> REFRESH,
 		JPIO67		=> JPIO67,
 
+		SYSCLKF_PRE	=> SYSCLKF_PRE,
 		SYSCLKF_CE	=> INT_SYSCLKF_CE,
 		SYSCLKR_CE	=> INT_SYSCLKR_CE,
 		DOT_CLK_CE_O	=> DOT_CLK_CE,

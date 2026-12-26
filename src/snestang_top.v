@@ -573,11 +573,12 @@ always @(posedge mclk, negedge iosys_resetn) begin
 end
 
 wire ddr_stall;
+wire rom_soon;
 reg rom_quiet = 1'b0;
 wire [127:0] ddr_rows; wire ddr_ok, ddr_done, ddr_rom_ack; wire [3:0] ddr_page;
 assign snes_enable = loaded && ~pause_snes_for_frame_sync && ~ddr_stall;
 
-wire sysclkf_ce, sysclkr_ce;
+wire sysclkf_ce, sysclkr_ce, sysclkf_pre;
 wire overlay;
 
 `ifdef CHIP_DSPn
@@ -599,7 +600,7 @@ main #(
     .USE_SS(1'b0)
 ) main (
     .MCLK(mclk), .ACLK(mclk), .RESET_N(snes_resetn), .ENABLE(snes_enable),
-    .SYSCLKF_CE(sysclkf_ce), .SYSCLKR_CE(sysclkr_ce), .REFRESH(refresh),
+    .SYSCLKF_CE(sysclkf_ce), .SYSCLKF_PRE(sysclkf_pre), .SYSCLKR_CE(sysclkr_ce), .REFRESH(refresh),
 
     .ROM_TYPE(smc_rom_type), .ROM_MASK(smc_rom_mask), .RAM_MASK(smc_ram_mask), .RAM_SIZE(smc_ram_size),
 
@@ -1105,7 +1106,7 @@ sdram_snes_ddr3only sdram(
     .DDR3_nRESET(DDR3_nRESET), .DDR3_CKE(DDR3_CKE), .DDR3_ODT(DDR3_ODT), .DDR3_DM(DDR3_DM),
     .dot_clk(dotclk), .sys_ce(sysclkf_ce), .smp_ce(SMP_CE),
     .rom_addr(rom_addr_sd[22:1]), .rom_din(rom_din), .rom_dout(rom_word),
-    .rom_req(rom_req), .rom_req_ack(rom_req_ack), .rom_we(rom_we), .rom_ds(rom_ds),
+    .rom_req(rom_req), .rom_soon(rom_soon), .rom_req_ack(rom_req_ack), .rom_we(rom_we), .rom_ds(rom_ds),
     .wram_addr(wram_addr_sd), .wram_din(wram_din), .wram_dout(wram_word),
     .wram_req(wram_req), .wram_req_ack(wram_req_ack), .wram_we(wram_we),
     .bsram_addr(bsram_addr_sd), .bsram_din({bsram_din, bsram_din}), .bsram_dout(bsram_word),
@@ -1113,7 +1114,7 @@ sdram_snes_ddr3only sdram(
     .bsram_ds({bsram_addr_sd[0], ~bsram_addr_sd[0]}),
     .aram_addr(ARAM_ADDR), .aram_din(ARAM_D), .aram_dout(aram_word),
     .aram_ce_n(ARAM_CE_N), .aram_oe_n(ARAM_OE_N), .aram_we_n(ARAM_WE_N),
-    .vram_oe_n(VRAM_OE_N), .vram_idle(VRAM_IDLE),
+    .vram_oe_n(VRAM_OE_N), .vram_idle(VRAM_IDLE), .run(snes_enable),
     .vram1_addr(VRAM1_ADDR[14:0]), .vram1_din(VRAM1_D), .vram1_dout(VRAM1_Q), .vram1_we_n(VRAM1_WE_N),
     .vram2_addr(VRAM2_ADDR[14:0]), .vram2_din(VRAM2_D), .vram2_dout(VRAM2_Q), .vram2_we_n(VRAM2_WE_N),
     .stat_clr(~snes_resetn), .dbg_rows(ddr_rows), .dbg_done(ddr_done)
@@ -1191,7 +1192,30 @@ sdram_snes sdram(
 `endif
 
 `ifdef DDR3_ONLY
-assign ddr_stall = 1'b0;
+// A wait state for the rare access that a refresh or a pile-up delays: ENABLE is low in the one mclk that would end the bus cycle. The CPU
+// or DMA does not move on, the clock generator runs another cycle, and the data is there at the end of that one.
+wire w_rom   = rom_rd && !BSRAM_OE_N && (ROM_ADDR[22:1] != rom_addr_sd[22:1] || !rom_word_valid || (rom_req != rom_req_ack && !rom_soon));
+wire w_wram  = wram_rd && !WRAM_OE_N && (WRAM_ADDR[16:1] != wram_addr_sd[16:1] || !wram_word_valid || wram_req != wram_req_ack);
+wire w_wrwr  = wram_wr && !wram_wr_r && !(wram_wr_go && wram_req == wram_req_ack);           // this write has not been taken
+wire w_bsram = bsram_rd && (BSRAM_ADDR != bsram_addr_sd || !bsram_word_valid || bsram_req != bsram_req_ack);
+reg ddr_wait = 1'b0;
+reg [15:0] wait_n = 16'd0;
+always @(posedge mclk) begin
+    ddr_wait <= snes_resetn && sysclkf_pre && (w_rom || w_wram || w_wrwr || w_bsram);
+    if (!snes_resetn) wait_n <= 16'd0; else if (ddr_wait && !(&wait_n)) wait_n <= wait_n + 16'd1;
+end
+assign ddr_stall = ddr_wait;
+`ifdef DDR3_WAITS
+// Waits by cause and all bus cycles in the last 0.78 s: rows 2 to 6 ROM, WRAM read, write not taken, save RAM, bus cycles / 256.
+reg [23:0] wt = 24'd0; reg [23:0] wc[0:4]; reg [15:0] wl[0:4]; integer wi;
+wire [4:0] wh = {sysclkf_ce, {4{sysclkf_pre && snes_resetn}} & {w_bsram, w_wrwr, w_wram, w_rom}};
+always @(posedge mclk) begin
+    wt <= wt + 24'd1;
+    for (wi = 0; wi < 5; wi = wi + 1) begin
+        if (wt == 24'd0) begin wc[wi] <= 24'd0; wl[wi] <= wi == 4 ? wc[wi][23:8] : wc[wi][15:0]; end else if (wh[wi]) wc[wi] <= wc[wi] + 24'd1;
+    end
+end
+`endif
 `elsif DDR3_HYB
 // The bus address changes after sysclkf_ce and holds for at least 6 mclk. If it asked for no new ROM word one mclk later,
 // the next request is at least 5 mclk away: room for a DDR3 refresh.
@@ -1565,6 +1589,8 @@ always @(posedge mclk) begin
     end
 end
 wire [127:0] dbg_all = pg_r;
+`elsif DDR3_WAITS
+wire [127:0] dbg_all = {ddr_rows[127:112], wl[0], wl[1], wl[2], wl[3], wl[4], ddr_rows[63:48], ddr_rows[31:16]};
 `elsif DDR3_APU
 // Sound CPU handshake. Row 1: entries into the boot ROM, returns to it after a program ran; 2, 3: ports 0..3 as written by the main CPU; 4, 5:
 // as written by the sound CPU; 6, 7: checksum and number of the bytes of the first upload (the same on every run); 8: ports 0, 1 of the main
@@ -1606,7 +1632,7 @@ always @(posedge mclk) begin
     vwr_q <= vwr;
     if (!snes_resetn) begin lt_cpu <= 8'd0; lt_dma <= 8'd0; end
     else begin
-        if (sysclkf_ce && (rom_late || wram_late) && !(&lt_cpu)) lt_cpu <= lt_cpu + 8'd1;
+        if (sysclkf_ce && snes_enable && (rom_late || wram_late) && !(&lt_cpu)) lt_cpu <= lt_cpu + 8'd1;
         if (((vwr && vwr_q && !sysclkf_ce && (rom_late || wram_late)) || (wram_wr_go && !wram_wr_r && rom_late)) && !(&lt_dma)) lt_dma <= lt_dma + 8'd1;
     end
 end
@@ -1765,7 +1791,7 @@ wire [127:0] dbg_all = {ddr_rows[127:112], fst, bad_w, bad_a, bad_b, all_b, cpu_
 `ifdef DDR3_ROMCHK
 wire [127:0] dbg_all = {ddr_rows[127:112], sum_w, sum_r[0], sum_r[1], ddr_rows[63:48], lt_cpu, ddr_rows[39:32], lt_dma, ddr_rows[23:0]};
 `else
-wire [127:0] dbg_all = {ddr_rows[127:48], lt_cpu, ddr_rows[39:32], lt_dma, ddr_rows[23:0]};
+wire [127:0] dbg_all = {ddr_rows[127:80], wait_n, ddr_rows[63:48], lt_cpu, ddr_rows[39:32], lt_dma, ddr_rows[23:0]};
 `endif
 `endif
 `endif
