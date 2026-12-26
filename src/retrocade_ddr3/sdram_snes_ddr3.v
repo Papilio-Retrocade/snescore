@@ -154,7 +154,8 @@ always @(posedge pclk or negedge pll_lock) begin
     if (!pll_lock) rstcnt <= 16'd0;
     else if (rstcnt != 16'hFFFF) rstcnt <= rstcnt + 16'd1;
 end
-wire ddr_resetn = (rstcnt == 16'hFFFF) & resetn;
+reg ddr_resetn = 1'b0;
+always @(posedge pclk) ddr_resetn <= (rstcnt == 16'hFFFF) & resetn;
 
 reg rd, wr, refresh;
 reg [25:0] addr;
@@ -165,7 +166,8 @@ wire [15:0] dout;
 wire data_ready, busy, wl_done;
 wire [15:0] wstep;
 wire [7:0] dll_step;
-reg [9:0] rc_val = 10'd0;            // {lane 1 pos, sel, lane 0 pos, sel}
+reg [15:0] rc_val = 16'd0;           // {lane 1 slot, pos, sel, lane 0 slot, pos, sel}
+reg rd_late = 1'b1;
 reg rc_load = 1'b0;
 reg adj_hold = 1'b1;
 reg dll_hold = 1'b0;
@@ -178,7 +180,7 @@ reg stop_en = 1'b1;
 reg [1:0] stop_ph = 2'd0;
 reg [7:0] dll_off = 8'd0;
 reg ck_inv = 1'b0;
-reg wr_early = 1'b0;
+reg wr_early = 1'b1;           // needed on the board: without it every write lands one tCK (two words) late
 wire phy_up;
 
 ddr3_controller #(.ROW_WIDTH(13), .COL_WIDTH(10)) u_ddr3 (
@@ -186,7 +188,7 @@ ddr3_controller #(.ROW_WIDTH(13), .COL_WIDTH(10)) u_ddr3 (
     .addr(addr), .rd(rd), .wr(wr), .refresh(refresh),
     .din(din), .be(be), .dout128(dout128), .dout(dout), .data_ready(data_ready), .busy(busy),
     .write_level_done(wl_done), .wstep(wstep),
-    .rc_val(rc_val), .rc_load(rc_load), .adj_hold(adj_hold), .dll_hold(dll_hold),
+    .rc_val(rc_val), .rc_load(rc_load), .rd_late(rd_late), .adj_hold(adj_hold), .dll_hold(dll_hold),
     .stop_en(stop_en), .stop_ph(stop_ph), .ck_inv(ck_inv), .wr_early(wr_early), .phy_up(phy_up), .dll_off(dll_off), .dll_step(dll_step),
     .debug(ddr_debug),
     .DDR3_nRESET(DDR3_nRESET), .DDR3_DQ(DDR3_DQ), .DDR3_DQS(DDR3_DQS), .DDR3_A(a13),
@@ -271,11 +273,17 @@ always @* begin
     else                  baddr = {bi[2:0], bi[7:3], bi[7:0], bi[4:0], bi[7:3]};
 end
 // Read training: write 16 words, then read them with all 32 gate positions and note which ones work for each byte lane.
-// Each lane gets the centre of its longest run of good positions.
+// At each position a lane is good if one burst slot returned the right word for all 16 start addresses. Each lane gets
+// that slot and the centre of its longest run of positions that agree on it.
 reg [5:0]  tk = 6'd0;
 reg [3:0]  tw = 4'd0;
-reg [1:0]  tbad = 2'b00;            // {lane 1, lane 0}
-reg [31:0] ok0 = 32'd0, ok1 = 32'd0;
+reg [7:0]  tok0 = 8'd0, tok1 = 8'd0; // burst slots that were right so far
+reg [127:0] tcap;
+reg        tv0 = 1'b0, tv1 = 1'b0;  // this position is good
+reg [2:0]  ts0 = 3'd0, ts1 = 3'd0;  // slot at this position
+reg [2:0]  ls0 = 3'd0, ls1 = 3'd0;  // slot at the previous good position
+reg [2:0]  bs0 = 3'd0, bs1 = 3'd0;  // slot of the best run
+reg [1:0]  tcst = 2'd0;
 reg [5:0]  run0 = 6'd0, best0 = 6'd0, run1 = 6'd0, best1 = 6'd0;
 reg [4:0]  end0 = 5'd0, end1 = 5'd0;
 reg        tfin = 1'b0;
@@ -283,35 +291,37 @@ reg        tpass = 1'b0;            // the first pass after a move only flushes 
 wire [15:0] tpat = {~tw, tw, tw, ~tw} ^ 16'h6996;
 wire [4:0] mid0 = end0 - best0[5:1];
 wire [4:0] mid1 = end1 - best1[5:1];
+wire [5:0] nrun0 = (run0 != 6'd0 && ts0 == ls0) ? run0 + 6'd1 : 6'd1;
+wire [5:0] nrun1 = (run1 != 6'd0 && ts1 == ls1) ? run1 + 6'd1 : 6'd1;
+function [2:0] first1(input [7:0] v);
+    first1 = v[0] ? 3'd0 : v[1] ? 3'd1 : v[2] ? 3'd2 : v[3] ? 3'd3 : v[4] ? 3'd4 : v[5] ? 3'd5 : v[6] ? 3'd6 : 3'd7;
+endfunction
+integer ti;
 wire test_ok = !bto && berr == 16'd0 && mask_ok == 2'b11;
 
 reg [7:0] lat = 8'd0, lat_max = 8'd0, lat_last = 8'd0;   // pclk from request seen to data, ROM and BSRAM
 
 `ifdef DDR3_DIAG
-// Raw read dump, 16 pages of 8 rows. Word 2 of the training pattern (good = BBBB, word n reads as four times n ^ 9) read at each gate position:
-// pages 0-3 positions 0-31 with the DLL step free, pages 4-7 the same with it held, pages 8-14 the 8 burst words at
-// positions 8-14 (DLL free), page 15 misc: dll_step free/held, ok1, ok0 (DLL free), wstep, error count, bad bits.
-reg dcfg = 1'b0, ddone = 1'b0;
+// Read training dump, 16 pages of 8 rows: {lane 1 slots that are right, lane 0 slots} at each gate position, 4 pages
+// for each variant (bit 0: READ one tCK late, bit 1: write data one tCK early). The last four positions are replaced by
+// {mask_ok, write leveling done, lane 1 and 0 best run / 4}, rc_val, error count, bad bits.
+reg [1:0] dcfg = 2'd0; reg ddone = 1'b0;
 reg [15:0] dm[0:127];
-reg [127:0] dsh; reg [3:0] dk = 4'd0; reg [6:0] dwa; reg [7:0] dsa, dsb;
 reg [6:0] dra = 7'd0, drb; reg [15:0] drd;
-reg [15:0] misc[0:7];
+reg [2:0] dk = 3'd0;
 reg [3:0] page = 4'd0; reg [26:0] pgt = 27'd0;
 always @(posedge pclk) begin pgt <= pgt + 27'd1; if (&pgt[25:0]) page <= page + 4'd1; end
 assign dbg_page = page; assign dbg_ok = 1'b0; assign dbg_done = ddone;
 always @(posedge pclk) begin
     dra <= {page, dra[2:0] + 3'd1}; drb <= dra;
-    drd <= (dra[6:3] == 4'd15) ? misc[dra[2:0]] : dm[dra];
+    drd <= dm[dra];
     if (drb[6:3] == page) dbg_rows[8'd127 - {drb[2:0], 4'd0} -: 16] <= drd;
 end
 always @(posedge pclk) begin
-    if (bs == B_TRW && data_ready && tpass && tw == 4'd2) begin
-        dm[{1'b0, dcfg, tk[4:0]}] <= dout; dsh <= dout128;
-        if (!dcfg && tk >= 6'd8 && tk <= 6'd14) dk <= 4'd8;
-        dwa <= {1'b1, tk[2:0], 3'd0};
-    end else if (dk != 4'd0) begin
-        dm[dwa] <= dsh[127:112]; dsh <= {dsh[111:0], 16'd0}; dwa <= dwa + 7'd1; dk <= dk - 4'd1;
-    end
+    dk <= (bs == B_END) ? dk + 3'd1 : 3'd0;
+    if (bs == B_END && !ddone && dk < 3'd4)
+        dm[{dcfg, 3'b111, dk[1:0]}] <= dk[1] ? (dk[0] ? bbad : berr) : (dk[0] ? rc_val : {mask_ok, wl_done, bto, best1, best0});
+    else if (bs == B_TC && tcst == 2'd0 && tk < 6'd28) dm[{dcfg, tk[4:0]}] <= {tok1, tok0};
 end
 `elsif DDR3_STRESS
 // Reset stress test: 250 DDR3 resets for each of 8 start-up variants, all in one bitstream, so placement is identical.
@@ -324,8 +334,8 @@ integer q;
 initial for (q = 0; q < 8; q = q + 1) begin s_fail[q]=0; s_to[q]=0; s_bad[q]=0; s_ok0[q]=16'hFFFF; s_cal[q]=0; s_w0[q]=16'hFFFF; s_w1[q]=0; end
 reg [27:0] pgt = 28'd0;
 always @(posedge pclk) pgt <= pgt + 28'd1;
-// 0.67 s per page: 0 {fail, timeout}, 1 bad bits, 2 and 4 gate positions 21..6 good in every run, lane 0 and lane 1,
-// 3 last run {phy_up, wl_done, 4'b0, rc_val}, 5 last run wstep {lane 1, lane 0},
+// 0.67 s per page: 0 {fail, timeout}, 1 bad bits, 2 unused, 4 last run length of the
+// best run {lane 1, lane 0}, 3 last run rc_val {slot, pos, sel} per lane, 5 last run wstep {lane 1, lane 0},
 // 6 and 7 as page 0
 reg [2:0] page = 3'd0; reg pgd = 1'b0;
 always @(posedge pclk) begin pgd <= pgt[26]; if (pgd != pgt[26]) page <= page + 3'd1; end
@@ -348,7 +358,7 @@ always @(posedge pclk) dbg_rows <= {
     init_done && live_err == 8'd0, mask_ok, stop_ph, 1'b0, attempts,
     berr,
     bbad,
-    bto, wl_done, 4'd0, rc_val,
+    rc_val,
     wstep,
     live_err, live_n[15:8],
     lat_max, lat_last,
@@ -380,7 +390,7 @@ always @(posedge pclk) begin
         B_RST: begin
             ctl_resetn <= 1'b0;
 `ifdef DDR3_DIAG
-            dll_hold <= dcfg;
+            stop_ph <= 2'd0; wr_early <= dcfg[1]; rd_late <= dcfg[0];
 `elsif DDR3_STRESS
             stop_en <= ~cfg[2]; stop_ph <= {cfg[1], 1'b0}; adj_hold <= ~cfg[0];
 `endif
@@ -389,7 +399,7 @@ always @(posedge pclk) begin
             if (bt[8]) begin ctl_resetn <= 1'b1; bt <= 21'd0; bs <= B_CAL; end
         end
         B_CAL: begin
-            tw <= 4'd0; tk <= 6'd0; tbad <= 2'b00; tfin <= 1'b0; tpass <= 1'b0; ok0 <= 32'd0; ok1 <= 32'd0;
+            tw <= 4'd0; tk <= 6'd0; bs0 <= 3'd0; bs1 <= 3'd0; tok0 <= 8'hFF; tok1 <= 8'hFF; tfin <= 1'b0; tpass <= 1'b0; tcst <= 2'd0;
             run0 <= 6'd0; best0 <= 6'd0; run1 <= 6'd0; best1 <= 6'd0;
             if (bt[4] && !busy && wl_done) begin bs <= B_TW; bt <= 21'd0; end
             else if (bt[20]) begin bto <= 1'b1; bs <= B_END; end        // 10 ms: write leveling is stuck
@@ -401,7 +411,7 @@ always @(posedge pclk) begin
             tw <= tw + 4'd1; bs <= (tw == 4'd15) ? B_TL : B_TW;
         end
         B_TL: begin                 // move both lanes to position tk, or to their final positions
-            rc_val <= tfin ? {mid1, mid0} : {tk[4:0], tk[4:0]};
+            rc_val <= tfin ? {bs1, mid1, bs0, mid0} : {3'd0, tk[4:0], 3'd0, tk[4:0]};
             rc_load <= 1'b1; bt <= 21'd0; bs <= B_TR;
         end
         B_TR: if (bt[5]) begin
@@ -409,9 +419,12 @@ always @(posedge pclk) begin
             else begin addr <= {3'd7, 13'h0AAA, 6'd0, tw}; rd <= 1'b1; bt <= 21'd0; bs <= B_TRW; end
         end
         B_TRW: begin
-            if (data_ready) bfirst <= dout;
+            if (data_ready) tcap <= dout128;
             if (bt[1] && !busy) begin
-                if (tpass) tbad <= tbad | {bfirst[15:8] != tpat[15:8], bfirst[7:0] != tpat[7:0]};
+                if (tpass) for (ti = 0; ti < 8; ti = ti + 1) begin
+                    if (tcap[(7 - ti) * 16 +: 8]     != tpat[7:0])  tok0[ti] <= 1'b0;
+                    if (tcap[(7 - ti) * 16 + 8 +: 8] != tpat[15:8]) tok1[ti] <= 1'b0;
+                end
                 tw <= tw + 4'd1;
                 bt <= 21'd16;       // the read path is idle for 16 pclk between reads
                 if (tw == 4'd15) tpass <= ~tpass;
@@ -419,13 +432,20 @@ always @(posedge pclk) begin
             end
         end
         B_TC: begin
-            ok0[tk[4:0]] <= !tbad[0]; ok1[tk[4:0]] <= !tbad[1]; tbad <= 2'b00;
-            if (tbad[0]) run0 <= 6'd0;
-            else begin run0 <= run0 + 6'd1; if (run0 >= best0) begin best0 <= run0 + 6'd1; end0 <= tk[4:0]; end end
-            if (tbad[1]) run1 <= 6'd0;
-            else begin run1 <= run1 + 6'd1; if (run1 >= best1) begin best1 <= run1 + 6'd1; end1 <= tk[4:0]; end end
-            tk <= tk + 6'd1;
-            bs <= (tk == 6'd31) ? B_TP : B_TL;
+            tcst <= tcst + 2'd1;
+            case (tcst)
+            2'd0: begin tv0 <= |tok0; tv1 <= |tok1; ts0 <= first1(tok0); ts1 <= first1(tok1); end
+            2'd1: begin
+                run0 <= tv0 ? nrun0 : 6'd0; run1 <= tv1 ? nrun1 : 6'd0;
+                if (tv0) begin ls0 <= ts0; if (nrun0 > best0) begin best0 <= nrun0; end0 <= tk[4:0]; bs0 <= ts0; end end
+                if (tv1) begin ls1 <= ts1; if (nrun1 > best1) begin best1 <= nrun1; end1 <= tk[4:0]; bs1 <= ts1; end end
+            end
+            2'd2: begin
+                tok0 <= 8'hFF; tok1 <= 8'hFF; tk <= tk + 6'd1;
+                bs <= (tk == 6'd31) ? B_TP : B_TL;
+            end
+            default: ;
+            endcase
         end
         B_TP: begin
             tfin <= 1'b1;
@@ -479,22 +499,16 @@ always @(posedge pclk) begin
         B_END: begin
             bt <= 21'd0;
 `ifdef DDR3_DIAG
-            if (!ddone) begin
-                dcfg <= 1'b1; ddone <= dcfg; bs <= B_RST;
-                if (dcfg) misc[0][7:0] <= dll_step; else begin
-                    misc[0][15:8] <= dll_step; misc[1] <= ok1[31:16]; misc[2] <= ok1[15:0]; misc[3] <= ok0[31:16];
-                    misc[4] <= ok0[15:0]; misc[5] <= wstep; misc[6] <= berr; misc[7] <= bbad;
-                end
-            end
+            if (!ddone && dk == 3'd4) begin dcfg <= dcfg + 2'd1; ddone <= &dcfg; bs <= B_RST; end
 `elsif DDR3_STRESS
             if (!stress_done) begin
-                s_cal[cfg] <= {phy_up, wl_done, 4'd0, rc_val}; s_w1[cfg] <= wstep;
+                s_cal[cfg] <= rc_val; s_w1[cfg] <= wstep;
                 if (!test_ok) s_fail[cfg] <= s_fail[cfg] + 8'd1;
                 if (bto)      s_to[cfg]   <= s_to[cfg] + 8'd1;
                 else begin
                     s_bad[cfg]  <= s_bad[cfg] | bbad;
-                    s_ok0[cfg]  <= s_ok0[cfg] & ok0[21:6];
-                    s_w0[cfg]   <= s_w0[cfg]  & ok1[21:6];
+                    s_ok0[cfg]  <= {bs0, bs1, 10'd0};
+                    s_w0[cfg]   <= {2'd0, best1, 2'd0, best0};
                 end
                 if (loop_n == LOOPS - 8'd1) begin
                     loop_n <= 8'd0; cfg <= cfg + 3'd1;

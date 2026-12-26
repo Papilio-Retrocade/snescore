@@ -81,10 +81,11 @@ module ddr3_controller
     output            write_level_done,  // 1 means write leveling is successful for this DQS
     output reg [15:0] wstep,        // write delay steps, 8 bits for each DQS. this is result of write leveling.
 
-    // Read timing for each byte lane: {lane 1 pos[1:0], sel[2:0], lane 0 pos[1:0], sel[2:0]}, taken over on rc_load.
-    // Pulse rc_load only while idle and give it 16 pclk.
-    input       [9:0] rc_val,
+    // Read timing for each byte lane: {lane 1 slot[2:0], pos[1:0], sel[2:0], lane 0 slot[2:0], pos[1:0], sel[2:0]},
+    // taken over on rc_load. Pulse rc_load only while idle and give it 16 pclk.
+    input      [15:0] rc_val,
     input             rc_load,
+    input             rd_late,      // 1: send the READ command one tCK later
     input             stop_en,      // 1: stop fclk while the SERDES reset is released (0 = old behaviour, diagnostic only)
     input       [1:0] stop_ph,      // which of the four fclk edges in a pclk the clock restarts on
     input             adj_hold,     // 1: stop the DQS clocks while calibration changes WSTEP or RCLKSEL
@@ -141,12 +142,14 @@ assign rst_lock_n = phy_run;
 assign phy_up = phy_run;
 
 reg [3:0] stop_sr = 4'd0;
+reg stop_m = 1'b0;                      // selected phase, registered so both gates see it on the same edge
 reg stop_b = 1'b0 /* synthesis syn_preserve=1 */;
 reg stop_l = 1'b0 /* synthesis syn_preserve=1 */;
 always @(posedge fclk) begin
     stop_sr <= {stop_sr[2:0], stop_p};
-    stop_b  <= stop_sr[stop_ph];
-    stop_l  <= stop_sr[stop_ph];
+    stop_m  <= stop_sr[stop_ph];
+    stop_b  <= stop_m;
+    stop_l  <= stop_m;
 end
 wire fclk_b, fclk_l;
 DHCEN u_gate_b (.CLKIN(fclk), .CE(stop_b), .CLKOUT(fclk_b));    // banks 4/5: DQ, DQS, DM, commands, BA, rest of A
@@ -178,11 +181,9 @@ reg [2:0] BA[3:0];
 assign DDR3_nCS = 1'b0;
 
 assign dout128 = {dq_in[0], dq_in[1], dq_in[2], dq_in[3], dq_in[4], dq_in[5], dq_in[6], dq_in[7]};
-`ifdef DDR3_800
-assign dout = dq_in[0];
-`else
-assign dout = dq_in[4];
-`endif
+// The first word of a burst can come out in any of the 8 slots, and not always in the same one on both byte lanes.
+reg [2:0] slot0 = 3'd0, slot1 = 3'd0;
+assign dout = {dq_in[slot1][15:8], dq_in[slot0][7:0]};
 
 // Our main FSM state
 reg [3:0] state;                   
@@ -288,7 +289,7 @@ always @(posedge pclk) begin
         if (adj == 4'd10) begin
             if (adj_w[0]) wstep[7:0]  <= wstep[7:0]  + 8'd1;
             if (adj_w[1]) wstep[15:8] <= wstep[15:8] + 8'd1;
-            if (adj_w == 2'b00) {rclkpos1, rclksel1, rclkpos0, rclksel0} <= rc_val;
+            if (adj_w == 2'b00) {slot1, rclkpos1, rclksel1, slot0, rclkpos0, rclksel0} <= rc_val;
         end
         cycle <= cycle;
     end else if (rc_load) begin                 // only while idle
@@ -386,11 +387,17 @@ always @(posedge pclk) begin
 // data_ready ___________________________________________________________________________________________/                               \______
 // busy  ________________________________/                                                                                               \______
         {READ, FIVEB'(RCD/4)}: begin              // 1       
-            {nRAS[RCD%4], nCAS[RCD%4], nWE[RCD%4]} <= CMD_Read;     // 101
-            BA[RCD%4] <= addr[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];    // bank id
-            A[RCD%4][12] <= 1'b1;                   // BL8 burst length
-            A[RCD%4][10] <= 1'b1;                   // set auto precharge
-            A[RCD%4][9:0] <= addr[COL_WIDTH-1:0];   // column address
+            if (rd_late) begin
+                {nRAS[RCD%4+1], nCAS[RCD%4+1], nWE[RCD%4+1]} <= CMD_Read;
+                BA[RCD%4+1] <= addr[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];
+                A[RCD%4+1][12] <= 1'b1; A[RCD%4+1][10] <= 1'b1; A[RCD%4+1][9:0] <= addr[COL_WIDTH-1:0];
+            end else begin
+                {nRAS[RCD%4], nCAS[RCD%4], nWE[RCD%4]} <= CMD_Read;     // 101
+                BA[RCD%4] <= addr[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];    // bank id
+                A[RCD%4][12] <= 1'b1;                   // BL8 burst length
+                A[RCD%4][10] <= 1'b1;                   // set auto precharge
+                A[RCD%4][9:0] <= addr[COL_WIDTH-1:0];   // column address
+            end
 
             dqs_hold <= 1'b1;                   // make hold pulse one cycle longer as we are having setup violation here...
         end
