@@ -22,8 +22,8 @@ set_clock_groups -asynchronous -group [get_clocks {sys_clk ck pclk mclk}] -group
 set_multicycle_path 2 -setup -end -from [get_clocks {mclk}] -to [get_clocks {pclk}]
 set_multicycle_path 1 -hold -end -from [get_clocks {mclk}] -to [get_clocks {pclk}]
 // The PPU's VRAM signals and the DSP's audio RAM signals are taken 1 pclk before the next mclk edge.
-set_multicycle_path 3 -setup -end -from [get_clocks {mclk}] -to [get_regs {sdram/va1_* sdram/va2_* sdram/vd1_* sdram/vw1_* sdram/vw2_* sdram/vrd_* sdram/aa1_* sdram/ad1_* sdram/ard_* sdram/awr_* sdram/vq1_* sdram/vq2_* sdram/vt1_* sdram/vt2_* sdram/at1_* sdram/vlz_*}]
-set_multicycle_path 2 -hold -end -from [get_clocks {mclk}] -to [get_regs {sdram/va1_* sdram/va2_* sdram/vd1_* sdram/vw1_* sdram/vw2_* sdram/vrd_* sdram/aa1_* sdram/ad1_* sdram/ard_* sdram/awr_* sdram/vq1_* sdram/vq2_* sdram/vt1_* sdram/vt2_* sdram/at1_* sdram/vlz_*}]
+set_multicycle_path 3 -setup -end -from [get_clocks {mclk}] -to [get_regs {sdram/va1_* sdram/va2_* sdram/vd1_* sdram/vw1_* sdram/vw2_* sdram/vrd_* sdram/aa1_* sdram/ad1_* sdram/ard_* sdram/awr_* sdram/vq1_* sdram/vq2_* sdram/vt1_* sdram/vt2_* sdram/vo1_* sdram/vo2_* sdram/at1_* sdram/vlz_*}]
+set_multicycle_path 2 -hold -end -from [get_clocks {mclk}] -to [get_regs {sdram/va1_* sdram/va2_* sdram/vd1_* sdram/vw1_* sdram/vw2_* sdram/vrd_* sdram/aa1_* sdram/ad1_* sdram/ard_* sdram/awr_* sdram/vq1_* sdram/vq2_* sdram/vt1_* sdram/vt2_* sdram/vo1_* sdram/vo2_* sdram/at1_* sdram/vlz_*}]
 set_multicycle_path 1 -setup -end -from [get_regs {rom_req_* wram_req_* bsram_req_*}] -to [get_clocks {pclk}]
 set_multicycle_path 0 -hold -end -from [get_regs {rom_req_* wram_req_* bsram_req_*}] -to [get_clocks {pclk}]
 
@@ -31,14 +31,21 @@ set_multicycle_path 0 -hold -end -from [get_regs {rom_req_* wram_req_* bsram_req
 // the second VRAM byte only 1 pclk before.
 set_multicycle_path 3 -setup -start -from [get_clocks {pclk}] -to [get_clocks {mclk}]
 set_multicycle_path 2 -hold -start -from [get_clocks {pclk}] -to [get_clocks {mclk}]
-set_multicycle_path 2 -setup -start -from [get_regs {sdram/rom_req_ack_* sdram/wram_req_ack_* sdram/bsram_req_ack_*}] -to [get_clocks {mclk}]
-set_multicycle_path 1 -hold -start -from [get_regs {sdram/rom_req_ack_* sdram/wram_req_ack_* sdram/bsram_req_ack_*}] -to [get_clocks {mclk}]
+set_multicycle_path 2 -setup -start -from [get_regs {sdram/hold_* sdram/rom_soon_* sdram/rom_req_ack_* sdram/wram_req_ack_* sdram/bsram_req_ack_*}] -to [get_clocks {mclk}]
+set_multicycle_path 1 -hold -start -from [get_regs {sdram/hold_* sdram/rom_soon_* sdram/rom_req_ack_* sdram/wram_req_ack_* sdram/bsram_req_ack_*}] -to [get_clocks {mclk}]
+// Whether a VRAM write is just being taken: 1 pclk.
+set_multicycle_path 1 -setup -start -from [get_regs {sdram/vs_* sdram/vw1_* sdram/vw2_*}] -to [get_clocks {mclk}]
+set_multicycle_path 1 -hold -start -from [get_regs {sdram/vs_* sdram/vw1_* sdram/vw2_*}] -to [get_clocks {mclk}]
 // Audio RAM: an ordinary slot has its data at age 13, one behind a VRAM pair at 14, and the DSP takes it at 16. That leaves 2 pclk
 // for the way through the SPC700 instruction decoder.
 set_multicycle_path 2 -setup -start -from [get_regs {sdram/aram_dout_*}] -to [get_clocks {mclk}]
 set_multicycle_path 1 -hold -start -from [get_regs {sdram/aram_dout_*}] -to [get_clocks {mclk}]
 set_multicycle_path 1 -setup -start -from [get_regs {sdram/vram1_dout_* sdram/vram2_dout_*}] -to [get_clocks {mclk}]
 set_multicycle_path 1 -hold -start -from [get_regs {sdram/vram1_dout_* sdram/vram2_dout_*}] -to [get_clocks {mclk}]
+
+// DMA data on its way back into the VRAM: at least 2 pclk old when a write is taken (src_ok).
+set_multicycle_path 2 -setup -end -from [get_regs {sdram/rom_dout_* sdram/wram_dout_* sdram/bsram_dout_*}] -to [get_regs {sdram/vd1_*}]
+set_multicycle_path 1 -hold -end -from [get_regs {sdram/rom_dout_* sdram/wram_dout_* sdram/bsram_dout_*}] -to [get_regs {sdram/vd1_*}]
 
 // Header metadata is established while the SNES is held in reset.
 set_false_path -from [get_nets {smc_*}]

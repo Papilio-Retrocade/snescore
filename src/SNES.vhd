@@ -60,6 +60,7 @@ entity SNES is
 		VRAM_WRA_N	: out std_logic;
 		VRAM_WRB_N	: out std_logic;
 		VRAM_RD_N	: out std_logic;
+		VRAM_QUIET	: out std_logic;
 		VRAM_IDLE	: out std_logic;
 		SMP_DBG		: out std_logic_vector(80 downto 0);	-- sound CPU: ports, end of a cycle, address (diagnostic)
 
@@ -371,6 +372,7 @@ begin
 		VRAM_DAO		=> VRAM_DAO,
 		VRAM_DBO		=> VRAM_DBO,
 		VRAM_RD_N	=> VRAM_RD_N,
+		VRAM_QUIET	=> VRAM_QUIET,
 		VRAM_IDLE	=> VRAM_IDLE,
 		VRAM_WRA_N	=> VRAM_WRA_N,
 		VRAM_WRB_N	=> VRAM_WRB_N,

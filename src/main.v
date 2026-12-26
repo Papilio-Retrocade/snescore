@@ -16,6 +16,7 @@ module main (
 	output            REFRESH,
 	output            DOT_CLK_CE,
 	output            SMP_CE,
+	output            VRAM_QUIET,
 	output            VRAM_IDLE,
 	output     [80:0] SMP_DBG,
 
@@ -267,6 +268,7 @@ SNES SNES
 	.VRAM_DAO(VRAM1_DO),
 	.VRAM_DBO(VRAM2_DO),
 	.VRAM_RD_N(VRAM_OE_N),
+	.VRAM_QUIET(VRAM_QUIET),
 	.VRAM_IDLE(VRAM_IDLE),
 	.SMP_DBG(SMP_DBG),
 	.VRAM_WRA_N(VRAM1_WE_N),

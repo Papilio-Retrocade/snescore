@@ -28,6 +28,7 @@ entity SPPU is
 		VRAM_WRA_N	: out std_logic;
 		VRAM_WRB_N	: out std_logic;
 		VRAM_RD_N	: out std_logic;
+		VRAM_QUIET	: out std_logic;		-- blanking, and no picture fetch before the end of this line
 		VRAM_IDLE	: out std_logic;		-- the VRAM address is the CPU's (VMADD), not a picture fetch
 		
 		EXTLATCH		: in std_logic;
@@ -798,6 +799,7 @@ VRAM_DAO <= DI;
 VRAM_DBO <= DI;
 
 VRAM_IDLE <= '0' when (BG_FETCH = '1' and BG_FORCE_BLANK = '0') or (OBJ_FETCH = '1' and FORCE_BLANK = '0') else '1';
+VRAM_QUIET <= '1' when (IN_VBL = '1' and V_CNT > LAST_VIS_LINE and V_CNT /= LAST_LINE) or (FORCE_BLANK = '1' and BG_FORCE_BLANK = '1') else '0';
 VRAM_RD_N <= '0' when ENABLE = '0' else 
              '0' when BG_FORCE_BLANK = '0' and IN_VBL = '0' else
 			    '0' when PA /= x"18" and PA /= x"19" else

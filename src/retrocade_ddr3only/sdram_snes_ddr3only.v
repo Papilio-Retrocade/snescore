@@ -68,6 +68,10 @@ module sdram_snes_ddr3only
     // VRAM straight from the PPU logic, not from a register on mclk: the signals are taken 1 pclk before the mclk edge.
     input             vram_oe_n,
     input             run,                  // the console's ENABLE
+    input             resume,               // a long pause ends in 4 mclk: start no refresh any more
+    output reg        hold,                 // please pause the console: refreshes have piled up
+    output            vram_wr_open,         // a VRAM write strobe is on whose write has not been taken
+    input             vram_quiet,           // blanking: no picture fetch in this line any more
     input             vram_idle,        // the address is the CPU's, not a picture fetch: this access can wait
     input      [14:0] vram1_addr,
     input       [7:0] vram1_din,
@@ -399,10 +403,11 @@ reg vs = 1'b0, vrd = 1'b0;              // vs: the registers below were just loa
 reg [14:0] va1 = 15'd0, va2 = 15'd0, vl1 = 15'h7FFF, vl2 = 15'h7FFF;
 reg  [7:0] vd1 = 8'd0, vd2 = 8'd0, vld1 = 8'd0, vld2 = 8'd0;
 reg vw1 = 1'b0, vw2 = 1'b0, vlw1 = 1'b0, vlw2 = 1'b0;
-// DMA data comes from the ROM or WRAM of the same bus cycle and may not be there yet when the write strobe starts: a write is
+// DMA data comes from the ROM, WRAM or save RAM of the same bus cycle and may not be there yet when the write strobe starts: a write is
 // taken one mclk into its strobe or later, once no ROM or WRAM read is running (the data is at least 2 pclk old then). The strobe lasts 3 mclk at least.
-wire src_ok = rom_req == rom_req_ack && wram_req == wram_req_ack;
+wire src_ok = rom_req == rom_req_ack && wram_req == wram_req_ack && bsram_req == bsram_req_ack;
 reg vlost = 1'b0 /* synthesis syn_preserve = 1 */;                       // a write strobe ended before its write was taken
+reg vo1 = 1'b0, vo2 = 1'b0;             // a write strobe was seen and its write has not been taken
 reg vskip = 1'b0;
 reg vq1 = 1'b0, vq2 = 1'b0;             // strobe already seen one mclk ago
 reg vt1 = 1'b0, vt2 = 1'b0;             // the write of this strobe has been taken
@@ -421,17 +426,20 @@ always @(posedge pclk) begin
     vs <= 1'b0;
     // Nor in the mclk after a request: the next one is at least two away, and the free command slot is for the others.
     if (v1n || v2n) vskip <= 1'b1; else if (mph == 2'd3) vskip <= 1'b0;
-    if (mph == 2'd2 && !vskip && ((!p[0] && !p[1]) || vdrop) && !((o[0] || o[1]) && (wrt != 2'd0 || vhold))) begin     // 1 pclk before the mclk edge, not while one waits:
+    if (mph == 2'd2 && !vskip && ((!p[0] && !p[1]) || vdrop) && !((o[0] || o[1]) && (cq == WR || wrt != 2'd0 || vhold))) begin     // 1 pclk before the mclk edge, not while one waits:
                                                                     // a write must not meet the open row of a read that is held back
         vs <= init_done; vrd <= !vram_oe_n; vlz <= vram_idle;
         va1 <= vram1_addr; vd1 <= vram1_din; vw1 <= !vram1_we_n && vq1 && src_ok;
         va2 <= vram2_addr; vd2 <= vram2_din; vw2 <= !vram2_we_n && vq2 && src_ok;
     end
-    vlost <= mph == 2'd2 && ((vram1_we_n && vq1 && !vt1) || (vram2_we_n && vq2 && !vt2));
+    // A pause takes the strobe away and it comes back afterwards: that is no loss, and no second write.
+    vlost <= mph == 2'd2 && run && ((vram1_we_n && vo1) || (vram2_we_n && vo2));
+    if (vt1 || (mph == 2'd2 && run && vram1_we_n)) vo1 <= 1'b0; else if (mph == 2'd2 && !vram1_we_n) vo1 <= 1'b1;
+    if (vt2 || (mph == 2'd2 && run && vram2_we_n)) vo2 <= 1'b0; else if (mph == 2'd2 && !vram2_we_n) vo2 <= 1'b1;
     if (mph == 2'd2) begin
         vq1 <= !vram1_we_n; vq2 <= !vram2_we_n;
-        if (vram1_we_n) vt1 <= 1'b0;
-        if (vram2_we_n) vt2 <= 1'b0;
+        if (vram1_we_n && run) vt1 <= 1'b0;
+        if (vram2_we_n && run) vt2 <= 1'b0;
     end
     if (v1n) begin vl1 <= va1; vld1 <= vd1; vlw1 <= vw1; if (vw1) vt1 <= 1'b1; end
     if (v2n) begin vl2 <= va2; vld2 <= vd2; vlw2 <= vw2; if (vw2) vt2 <= 1'b1; end
@@ -495,21 +503,34 @@ end
 reg [5:0] vid = 6'd0;                   // dots since the last VRAM read: from 32 on it is not the visible picture that reads
 always @(posedge pclk)
     if ((v1n && !vw1) || (v2n && !vw2)) vid <= 6'd0; else if (dcnt == 6'd1 && !vid[5]) vid <= vid + 6'd1;
-// A pause (a wait state, the frame sync) moves the console's requests but not these counters: no refresh from there to the start of the next
-// dot, unless the pause lasts (no game running).
-reg nrf = 1'b0;
+// A pause (a wait state, the frame sync) moves the console's requests but not these counters: no refresh from there until
+// the next dot, the next CPU cycle and the next APU cycle have begun, unless the pause lasts (no game running).
+reg nrf = 1'b0, nrc = 1'b0, nra = 1'b0;
 reg [7:0] pcnt = 8'd0;                  // mclk paused
 wire halt = mph != 2'd0 && !run;        // 2 pclk after the mclk edge at the earliest
 always @(posedge pclk) begin
-    if (halt) nrf <= 1'b1; else if (mph == 2'd1 && dcnt == 6'd2) nrf <= 1'b0;
+    if (halt) nrf <= 1'b1; else if (mph == 2'd1 && dcnt == 6'd1) nrf <= 1'b0;
+    if (halt) nrc <= 1'b1; else if (ccnt == 6'd1) nrc <= 1'b0;
+    if (halt) nra <= 1'b1; else if (acnt == 6'd1) nra <= 1'b0;
     if (mph == 2'd2) pcnt <= run ? 8'd0 : (&pcnt) ? pcnt : pcnt + 8'd1;
 end
+// A game can leave no room for a long time (DMA to VRAM in forced blanking). Then the console is paused for as long as it takes.
+initial hold = 1'b0;
+wire act_busy = rfc != 4'd0;
+always @(posedge pclk) if (mph == 2'd1) hold <= init_done && (owed >= 4'd4 || (hold && !(owed == 4'd0 && !act_busy)));
+reg rest = 1'b0;                        // paused for that, and the last requests have come in
+always @(posedge pclk) rest <= hold && !run && pcnt >= 8'd2;
+assign vram_wr_open = (!vram1_we_n && !vt1 && !(vs && vw1)) || (!vram2_we_n && !vt2 && !(vs && vw2));
+reg res = 1'b0;
+always @(posedge pclk) if (mph == 2'd1) res <= resume;
+reg quiet = 1'b0;                       // else the dots without a read may be the gap before the first fetch of a line
+always @(posedge pclk) if (mph == 2'd1) quiet <= vram_quiet && vid[5];
 reg ref_win = 1'b0;                     // registered: looks one pclk ahead
 always @(posedge pclk)
-    ref_win <= (!(nrf || halt) || &pcnt) && (dcnt >= 6'd3 && dcnt <= 6'd8 || dcnt[5] || vid[5]) && (ccnt >= 6'd6 && ccnt <= 6'd19 || &ccnt) &&
+    ref_win <= (!(nrf || nrc || nra || halt) || (&pcnt && !res)) && (dcnt >= 6'd3 && dcnt <= 6'd8 || dcnt[5] || quiet) && (ccnt >= 6'd6 && ccnt <= 6'd19 || &ccnt) &&
                (acnt >= 6'd4 && acnt <= 6'd14 || &acnt);
 wire ref_force = owed >= 4'd7;
-wire ref_go = owed != 4'd0 && (ref_win || ref_force) && p == 6'd0 && o == 6'd0 && (&bz) && act_ok;
+wire ref_go = owed != 4'd0 && (ref_win || (rest && hold) || ref_force) && p == 6'd0 && o == 6'd0 && (&bz) && act_ok;
 
 // Right after the PPU signals were taken only a VRAM 1 request can go out: nothing but the operation depends on the comparison.
 // Both ACTs first: that way the banks are closed again just in time for a refresh before the next dot.
@@ -573,7 +594,7 @@ always @(posedge pclk) begin
     if (wrt != 2'd0) wrt <= wrt - 2'd1;
     rdt <= 1'b0;
     if (rfc != 4'd0) rfc <= rfc - 4'd1;
-    rd_ok <= !(init_done && rop == WR) && wrt <= 2'd1; act_ok <= !(init_done && rop == REF) && rfc <= 4'd1;
+    rd_ok <= !(init_done && rop == WR) && cq != WR && wrt <= 2'd1; act_ok <= !(init_done && rop == REF) && rfc <= 4'd1;
     flush <= rfc == 4'd4 || rfc == 4'd3;        // nothing is on its way now: put the read FIFO pointers back to 0
     if (!init_done) begin
         p <= 6'd0; o <= 6'd0; bz <= 6'h3F; rfc <= 4'd0; owed <= 4'd0; rtim <= 10'd0; forced <= 8'd0; flush <= 1'b0;
@@ -581,6 +602,18 @@ always @(posedge pclk) begin
         for (k = 0; k < 6; k = k + 1) bw[k] <= 3'd0;
         wrt <= 2'd0;
     end else begin
+        // The rest of a write follows one pclk after the command: not in the path of the scheduler.
+        if (cq == WR) begin
+            wrt <= 2'd2;
+            case (cqi)
+                V1: vram1_dout <= vld1;
+                V2: vram2_dout <= vld2;
+                ROM: rom_done <= rs;
+                WRAM: wram_done <= ws;
+                BSR: bsram_done <= bsr;
+                default: ;
+            endcase
+        end
         if (v1n) p[0] <= 1'b1;
         if (v2n) p[1] <= 1'b1;
         if (rom_req ^ rs) p[2] <= 1'b1;
@@ -593,17 +626,9 @@ always @(posedge pclk) begin
         end
         RD: begin o[rix] <= 1'b0; rdt <= 1'b1; end
         WR: begin
-            o[rix] <= 1'b0; wrt <= 2'd3;
-            case (rix)
-                V1: vram1_dout <= vld1;
-                V2: vram2_dout <= vld2;
-                ROM: rom_done <= rs;
-                WRAM: wram_done <= ws;
-                BSR: bsram_done <= bsr;
-                default: ;
-            endcase
+            o[rix] <= 1'b0;
         end
-        REF: begin rfc <= 4'd9; owed <= owed - 4'd1; if (!ref_win && !(&forced)) forced <= forced + 8'd1; end
+        REF: begin rfc <= 4'd9; owed <= owed - 4'd1; if (!ref_win && !rest && !(&forced)) forced <= forced + 8'd1; end
         default: ;
         endcase
         rtim <= rtim + 10'd1;
@@ -652,8 +677,10 @@ always @(posedge pclk) dbg_rows <= {
     2'd0, top_rc, {top_rl, top_slot}, s_min, 1'b0, top1, 1'b0, top0, wstep };
 `elsif DDR3_TRACE
 // The 18 commands up to the READ of the first audio RAM (or VRAM: DDR3_TRACE_V) access that took too long, oldest first, 6 bits each:
-// {op, client}. Rows 2 to 8, after 4 bits with the age.
+// {op, client}. Rows 2 to 8, after 4 bits with the age. Row 1 ends with the mclk since the last pause (63: long ago).
 reg [107:0] hist = 108'd0, snap = 108'd0, trc = 108'd0;
+reg [5:0] sp = 6'd63, trc_sp = 6'd0;
+always @(posedge pclk) if (mph == 2'd2) sp <= !run ? 6'd0 : (&sp) ? sp : sp + 6'd1;
 reg [3:0] trc_age = 4'd0; reg trc_v = 1'b0, clr2 = 1'b0, vs_q = 1'b0;
 `ifdef DDR3_TRACE_V
 wire trc_rd = cq == RD && (cqi == V1 || cqi == V2), trc_hit = dv && age_v > 6'd11;
@@ -667,10 +694,10 @@ always @(posedge pclk) begin
     hist <= {hist[101:0], (rfc == 4'd9) ? 6'b001000 : (cq == NOP) ? (vs_q ? 6'b111001 : 6'b111000) : {cq, cqi}};
     vs_q <= vs;
     if (trc_rd) snap <= hist;
-    if (clr2) trc_v <= 1'b0; else if (trc_hit && !trc_v) begin trc_v <= 1'b1; trc <= snap; trc_age <= trc_a[3:0]; end
+    if (clr2) trc_v <= 1'b0; else if (trc_hit && !trc_v) begin trc_v <= 1'b1; trc <= snap; trc_age <= trc_a[3:0]; trc_sp <= sp; end
 end
 assign dbg_done = init_done;
-always @(posedge pclk) dbg_rows <= {init_done, wr_early, stop_ph, attempts[3:0], 1'b0, trc_v, max_a, trc_age, trc};
+always @(posedge pclk) dbg_rows <= {init_done, wr_early, stop_ph, attempts[3:0], 1'b0, trc_v, trc_sp, trc_age, trc};
 `else
 assign dbg_done = init_done;
 always @(posedge pclk) dbg_rows <= {
