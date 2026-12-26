@@ -51,3 +51,19 @@ Build: `gw_sh build.tcl retrocade_ddr3`, 17.5k logic (85%), timing met.
   combinational stall, build 18). CPU runs real code from DDR3, so the remaining fault is in how the stalled core talks to
   ROM/WRAM/BSRAM data or to the unchanged ARAM/VRAM SDRAM. Next: compare ROM reads against a known pattern while the core
   runs (done: live check reads clean), then check WRAM byte writes and the SDRAM channel timing under `snes_enable` gating.
+
+## Update 3 (Dec 26, early morning): why the picture is wrong, and what to do
+- Placement lottery: with identical RTL, builds differ in DDR3 read capture AND in whether DDR3 calibration completes at all
+  (build 22 never became ready: the ESP then reports "FPGA not ready" and Wi-Fi drops). The training sweep helped some builds
+  (17), not others. Build 17's binary is kept as a fixed reference: ddr3fit-results/hyb_train_build17.bin (outside git).
+- DDR3 side verified on hardware (build 17/19): byte-masked writes (DM) correct, 256-word self test clean, live read-back clean.
+- Rings.sfc and HelloWorld.sfc both render noise on the hybrid, so graphics are wrong in general, not one ROM.
+- Control experiment on the STOCK Retrocade build (no DDR3) with `STALL_TEST` (random 8-14 mclk freezes of `snes_enable`,
+  about 1 per 64 mclk): picture breaks (black, then faint noise with even-length freezes). So freezing the core with ENABLE is not
+  transparent to this design; `clkref` of the carrier-SDRAM controller is DOT_CLK_CE, which stops during a freeze, and ARAM/VRAM
+  use a fixed 8-fast-clock frame with fixed data return cycles.
+- Consequence: the stall-the-core approach needs a different answer. Options: (1) meet the fixed latency instead (ROM prefetch:
+  fetches are mostly sequential; keep WRAM/BSRAM/ARAM/VRAM on the carrier SDRAM, DDR3 only for large ROM), (2) freeze only at
+  frame-aligned moments, (3) run the SNES clock slower.
+- Recovery trick when the board drops off Wi-Fi: pulse DTR/RTS on the ESP USB serial port (COM10) to reset the ESP, then
+  flash within ~10 s, before the ESP gives up on a missing FPGA core.

@@ -1107,7 +1107,18 @@ always @(posedge mclk) begin
 end
 assign ddr_stall = ddr_stall_r;
 `else
+`ifdef STALL_TEST
+// diagnostic: random freezes of the whole core on the stock design, to see whether freezing itself breaks the picture
+reg [15:0] st_lfsr = 16'hACE1; reg [4:0] st_cnt = 5'd0; reg st_r = 1'b0;
+always @(posedge mclk) begin
+    st_lfsr <= {st_lfsr[14:0], st_lfsr[15] ^ st_lfsr[13] ^ st_lfsr[12] ^ st_lfsr[10]};
+    if (st_cnt != 5'd0) begin st_cnt <= st_cnt - 5'd1; st_r <= 1'b1; end
+    else begin st_r <= 1'b0; if (st_lfsr[5:0] == 6'd0) st_cnt <= 5'd8 + {2'b0, st_lfsr[8:7], 1'b0}; end
+end
+assign ddr_stall = st_r;
+`else
 assign ddr_stall = 1'b0;
+`endif
 `endif
 
 `ifdef DDR3_HYB
