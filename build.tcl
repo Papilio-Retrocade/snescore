@@ -167,7 +167,7 @@ if {$dev eq "nano20k"} {
     add_file -type verilog "src/retrocade/sector_dpram.v"
     add_file -type verilog "src/mistle/sd_rw.v"
     add_file -type verilog "src/mistle/sdcmd_ctrl.v"
-    add_file "src/mistle/snes_xml.hex"
+    add_file "src/retrocade_ddr3only/snes_xml.hex"
     set_option -output_base_name snestang_${dev}
 } elseif {$dev eq "mega60k"} {
     set_device GW5AT-LV60PG484AC1/I0 -device_version B

@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SNES configuration -->
+<config name="SNES-DDR3" version="0.2.0-ddr3-beta.1">
+  <actions>
+    <action name="init">
+      <!-- (try to) load config from sd card -->
+      <load file="snes.ini"/>
+      <set id="R" value="1"/>  <!-- keep machine in reset -->
+    </action>
+    
+    <!-- the ready action is being executed once all -->
+    <!-- initialization has been done -->
+    <action name="ready">
+      <set id="R" value="0"/>  <!-- release reset -->
+    </action>
+      
+    <action name="save">
+      <!-- save config to sd card -->
+      <save file="snes.ini"/>
+    </action>
+      
+    <action name="reset">
+      <!-- trigger a system reset -->
+      <set id="R" value="1"/>
+      <delay ms="10"/>
+      <set id="R" value="0"/>      
+    </action>
+    
+    <action name="reset_hide">
+      <!-- trigger a system reset and hide OSD -->
+      <link action="reset"/>
+      <hide/>      
+    </action>      
+
+    <action name="hide">
+      <hide/>      
+    </action>      
+  </actions>
+  
+  <menu label="SNES (DDR3 test)">
+    <fileselector label="Cartridge" ext="sfc;smc" index="0" action="hide"/>
+    <menu label="Settings">
+      <list label="Buttons:" id="S" default="1">
+        <listentry label="XY/AB" value="0"/>
+        <listentry label="YX/BA" value="1"/>
+      </list>      
+      <button label="Save settings" action="save"/>
+    </menu>
+    <button label="Reset" action="reset_hide"/>
+  </menu>    
+</config>

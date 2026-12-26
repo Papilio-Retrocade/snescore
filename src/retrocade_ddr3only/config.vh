@@ -33,7 +33,7 @@
 `define S0_N   // Retrocade Key1 (T10) is active low
 `define S1_N   // no second button: the unconnected pin idles high (pull-up) = released
 `define LED_N
-`define RETROCADE_DEBUG
+// `define RETROCADE_DEBUG   // counters over the picture (STATUS.md); the DDR3_ diagnostics below need it too
 
 
 // `define DDR3_STRESS   // reset stress test instead of the game: see sdram_snes_ddr3only.v

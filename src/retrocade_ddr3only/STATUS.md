@@ -1,5 +1,12 @@
 # SNES with all memory in the module DDR3: status
 
+## Builds
+- `config.vh` is set for a release: no counters over the picture. `RETROCADE_DEBUG` brings them back; then also enable the `vlos` line at the end
+  of `snestang.sdc`.
+- The core reports itself as `SNES-DDR3` (`snes.xml` here; the FPGA reads `snes_xml.hex`, the gzip of it), so that the Loader can tell it from the
+  SDRAM version. Settings are shared with that one (`snes.ini`).
+- Release tags must not contain "retrocade": papilioworks.com takes the newest snescore tag with that word as the SDRAM version.
+
 Paused on 26 December 2026 at a working state. Goal: run every Retrocade core without the SDRAM chip on the carrier board.
 Until then the SDRAM (or at least its footprint) stays on the board.
 
@@ -15,10 +22,12 @@ Until then the SDRAM (or at least its footprint) stays on the board.
   `snestang_top.v`). There the new input is tied to 0, but `$420x/$43xx` writes now also need ENABLE.
 
 ## Open: timing
-pclk setup (86.4 MHz) still misses by 0.3 ns in the build tested and by up to 1.2 ns in two other placements. The paths go from the scheduler
-(`o_*`, `p_*`) to the DDR3 address and data registers (`u_ddr3/A_*`, `wd1_*`). A small edit can move this either way: compare several
-placements (`place_option`, `route_option` in `build.tcl`) and look at the report before loading.
-"pclk Hold -21.6 ns, 2 endpoints" is in every build and does no harm.
+- Release build: pclk (86.4 MHz) meets setup with 0.48 ns to spare. One path of the fast clock (`stop_mb -> stop_b`) misses by 0.2 ns; it is
+  only used while the DDR3 starts.
+- With the counters on, pclk misses by 0.3 to 1.2 ns, depending on the placement. The paths go from the scheduler (`o_*`, `p_*`) to the DDR3 address
+  and data registers (`u_ddr3/A_*`, `wd1_*`). A small edit can move this either way: compare several placements (`place_option`, `route_option`
+  in `build.tcl`) and read the report before loading.
+- "pclk Hold -21.6 ns, 2 endpoints" is in every build and does no harm.
 
 ## Rules that were expensive to find
 - **Never pause the console at an arbitrary moment.** The CPU and DMA write strobes start in the middle of a bus cycle, and only while ENABLE
