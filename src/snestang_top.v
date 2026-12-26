@@ -1105,7 +1105,11 @@ always @(posedge mclk) begin
                      // a write that arrives while the previous DDR3 request is still open would be dropped
                      || (bsram_wr && bsram_req != bsram_req_ack);
 end
+`ifdef NO_STALL
+assign ddr_stall = 1'b0;
+`else
 assign ddr_stall = ddr_stall_r;
+`endif
 `else
 `ifdef STALL_TEST
 // diagnostic: random freezes of the whole core on the stock design, to see whether freezing itself breaks the picture

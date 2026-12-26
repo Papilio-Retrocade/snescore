@@ -67,3 +67,13 @@ Build: `gw_sh build.tcl retrocade_ddr3`, 17.5k logic (85%), timing met.
   frame-aligned moments, (3) run the SNES clock slower.
 - Recovery trick when the board drops off Wi-Fi: pulse DTR/RTS on the ESP USB serial port (COM10) to reset the ESP, then
   flash within ~10 s, before the ESP gives up on a missing FPGA core.
+
+## Update 4 (Dec 25 2026): no-freeze experiment
+
+Config flags `WRAM_SD` + `NO_STALL` (ROM/BSRAM on DDR3, WRAM/ARAM/VRAM on carrier SDRAM, core never frozen):
+build 23 calibrates and boots (self-test rows clean), but HelloWorld gives a black picture.
+Freezing the core is not transparent (STALL_TEST control on the stock design also breaks the picture),
+and without freezing the DDR3 request path (~250-320 ns: mclk reg, 2FF sync, arbiter, ack sync)
+misses the core's fixed ~58 ns read latency. Sequential prefetch can hide hits but not branches/jumps.
+Remaining options: frame-aligned freezes only; slower SNES clock; keep ROM in a small SDRAM/BRAM cache
+filled from DDR3 (needs a much faster request path in the fast clock domain).

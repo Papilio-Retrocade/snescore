@@ -34,3 +34,6 @@
 `define LED_N
 `define RETROCADE_DEBUG
 
+
+`define WRAM_SD
+`define NO_STALL
