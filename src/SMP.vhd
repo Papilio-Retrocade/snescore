@@ -27,6 +27,7 @@ entity SMP is
 		CS_N				: in std_logic;
 
 		SPC_S0			: out std_logic;
+		PORT_DBG			: out std_logic_vector(63 downto 0);	-- ports 3..0 as written by the sound CPU, then by the main CPU
 
 		IO_ADDR     	: in std_logic_vector(16 downto 0);
 		IO_DAT  			: in std_logic_vector(15 downto 0);
@@ -386,6 +387,7 @@ begin
 	end process;
 	
 	A <= SPC700_A;
+	PORT_DBG <= CPUO(3) & CPUO(2) & CPUO(1) & CPUO(0) & CPUI(3) & CPUI(2) & CPUI(1) & CPUI(0);
 	WE <= SPC700_R_WN or not RAM_WRITE_EN;
 	DO <= SPC700_D_OUT;
 

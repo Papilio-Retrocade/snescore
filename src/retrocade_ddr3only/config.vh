@@ -40,3 +40,9 @@
 // `define DDR3_SHADOW   // game with a check of WRAM and ARAM reads against copies in block RAM: see snestang_top.v
 // `define DDR3_TRACE    // game with the commands before the first late access on the overlay: see sdram_snes_ddr3only.v
 // `define DDR3_ROMCHK   // the cartridge is read back twice before the game starts, sums in rows 2 to 4: see snestang_top.v
+// `define DDR3_PARITY   // every byte of ARAM and VRAM against a parity copy; needs CHIP_DSPn off: see snestang_top.v
+// `define DDR3_CRASH    // every byte of WRAM, and the CPU jumps before a game restart; needs CHIP_DSPn off: see snestang_top.v
+// `define DDR3_APU      // sound CPU handshake on the overlay: see snestang_top.v
+// `define DDR3_DUMP     // CPU jump history and pages of ROM and audio RAM on the overlay: see snestang_top.v
+// `define DDR3_BUS      // CPU bus trace around a crash on the overlay: see snestang_top.v
+// `define DDR3_ROMPAR   // ROM reads of the running game against the parity of the loaded words, on the overlay: see snestang_top.v

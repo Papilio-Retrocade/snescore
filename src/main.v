@@ -16,6 +16,7 @@ module main (
 	output            DOT_CLK_CE,
 	output            SMP_CE,
 	output            VRAM_IDLE,
+	output     [80:0] SMP_DBG,
 
 	output reg [23:0] ROM_ADDR,
 	output reg [15:0] ROM_D,
@@ -265,6 +266,7 @@ SNES SNES
 	.VRAM_DBO(VRAM2_DO),
 	.VRAM_RD_N(VRAM_OE_N),
 	.VRAM_IDLE(VRAM_IDLE),
+	.SMP_DBG(SMP_DBG),
 	.VRAM_WRA_N(VRAM1_WE_N),
 	.VRAM_WRB_N(VRAM2_WE_N),
 

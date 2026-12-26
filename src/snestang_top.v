@@ -633,7 +633,20 @@ main #(
 
     .AUDIO_L(audio_l), .AUDIO_R(audio_r), .AUDIO_READY(audio_ready),
 
-    .JOY1_P6(), .JOY2_P6(), .JOY2_P6_in(1'b0), .DOT_CLK_CE(DOT_CLK_CE), .SMP_CE(SMP_CE), .VRAM_IDLE(VRAM_IDLE), .EXT_RTC(65'd0),
+    .JOY1_P6(), .JOY2_P6(), .JOY2_P6_in(1'b0), .DOT_CLK_CE(DOT_CLK_CE), .SMP_CE(SMP_CE), .VRAM_IDLE(VRAM_IDLE),
+`ifdef DDR3_PARITY
+    .SMP_DBG(SMP_DBG),
+`endif
+`ifdef DDR3_DUMP
+    .SMP_DBG(SMP_DBG),
+`endif
+`ifdef DDR3_APU
+    .SMP_DBG(SMP_DBG),
+`endif
+`ifdef DDR3_CRASH
+    .SMP_DBG(SMP_DBG),
+`endif
+    .EXT_RTC(65'd0),
     .GG_EN(1'b0), .GG_CODE(129'd0), .GG_RESET(1'b0), .GG_AVAILABLE(),
     .SPC_MODE(1'b0), .IO_ADDR(17'd0), .IO_DAT(16'd0), .IO_WR(1'b0),
 
@@ -1444,6 +1457,141 @@ wire dbg_row3 = overlay_y >= 8'd44 && overlay_x >= 8'd4 && dbg_x3 < 8'd192 && (d
                 && dbg_n3 < 4'd8 && (dbg_y3 % 8'd20) < 8'd16;
 `ifdef DDR3_STRESS
 wire [127:0] dbg_all = ddr_rows;
+`elsif DDR3_ROMPAR
+// Every ROM word the CPU or DMA takes from 000000-03FFFF and 080000-0BFFFF against the parity of the word that was loaded there.
+// Row 1: wrong words, late ones; 2, 3: address of the first wrong one; 4: what was read; 5: the same word when the bus asks for it again; 6, 7: words
+// checked / 65536 and the DDR3 row with the longest ROM wait; 8: address bits 15:0 of the last wrong one.
+reg [7:0] lt_cpu = 8'd0;
+reg rpa [0:131071] /* synthesis syn_ramstyle="block_ram" */;
+reg rpb [0:131071] /* synthesis syn_ramstyle="block_ram" */;
+reg qa, qb, fst = 0;
+wire ld_go = rom_req == rom_req_ack && !loaded && !ld_empty && ld_wait == 2'd0;
+always @(posedge mclk) begin if (ld_go && ld_waddr[21:17] == 5'd0) rpa[ld_waddr[16:0]] <= ^ld_q; qa <= rpa[ROM_ADDR[17:1]]; end
+always @(posedge mclk) begin if (ld_go && ld_waddr[21:17] == 5'd2) rpb[ld_waddr[16:0]] <= ^ld_q; qb <= rpb[ROM_ADDR[17:1]]; end
+reg [7:0] rbad = 0; reg [23:0] rf_a = 0; reg [15:0] rf_d = 0, rf_2 = 0, rf_l = 0; reg [31:0] rn = 0;
+wire in_a = ROM_ADDR[22:18] == 5'd0, in_b = ROM_ADDR[22:18] == 5'd2;
+wire take = sysclkf_ce && rom_rd && !BSRAM_OE_N && (in_a || in_b);
+always @(posedge mclk) begin
+    if (!snes_resetn) begin rbad <= 0; fst <= 0; rn <= 0; rf_2 <= 0; end
+    else if (take) begin
+        rn <= rn + 32'd1;
+        if (fst && ROM_ADDR[22:1] == rf_a[22:1]) rf_2 <= rom_word;
+        if ((in_a ? qa : qb) != ^rom_word) begin
+            if (!(&rbad)) rbad <= rbad + 8'd1;
+            rf_l <= ROM_ADDR[15:0];
+            if (!fst) begin fst <= 1'b1; rf_a <= ROM_ADDR[23:0]; rf_d <= rom_word; end
+        end
+    end
+end
+wire [127:0] dbg_all = {rbad, lt_cpu, 8'd0, rf_a, rf_d, rf_2, rn[31:16], ddr_rows[47:32], rf_l};
+always @(posedge mclk) if (!snes_resetn) lt_cpu <= 8'd0; else if (sysclkf_ce && rom_rd && !BSRAM_OE_N && (rom_req != rom_req_ack || ROM_ADDR[22:1] != rom_addr_sd[22:1]) && !(&lt_cpu)) lt_cpu <= lt_cpu + 8'd1;
+`elsif DDR3_BUS
+// The last 256 ROM and WRAM cycles of the CPU bus up to 60 cycles after the first read of ROM ..9EA9 behind an NMI (Donkey Kong Country), or 8 after a BRK.
+// Pages of 0.8 s: row 1 = event number, 80xx when frozen; rows 2 to 4 and 5 to 7 = two events: {kind (0 ROM read, 1 WRAM read, 2 WRAM write), address
+// bits 23:16}, address, {data, 0}.
+reg [39:0] er [0:255] /* synthesis syn_ramstyle="block_ram" */;
+reg [7:0] ew = 0, left = 0;
+reg nmi = 0, trg = 0, stp = 0;
+wire e_rom = rom_rd && !BSRAM_OE_N, e_wr = wram_rd && !WRAM_OE_N, e_ww = wram_wr && !WRAM_CE_N;
+wire ev = snes_resetn && sysclkf_ce && !stp && (e_rom || e_wr || e_ww);
+always @(posedge mclk) begin
+    if (ev) er[ew] <= e_rom ? {8'd0, ROM_ADDR[23:0], ROM_Q[7:0]} : {e_ww ? 8'd2 : 8'd1, 7'd0, WRAM_ADDR[16:0], e_ww ? WRAM_D : WRAM_Q};
+    if (!snes_resetn) begin ew <= 0; left <= 0; nmi <= 0; trg <= 0; stp <= 0; end
+    else if (ev) begin
+        ew <= ew + 8'd1;
+        if (e_rom && ROM_ADDR[15:0] == 16'hFFEA) nmi <= 1'b1;
+        if (!trg && e_rom && nmi && ROM_ADDR[15:0] == 16'h9EA9) begin trg <= 1'b1; left <= 8'd60; end
+        else if (e_rom && ROM_ADDR[15:0] == 16'hFFE6 && !(trg && left < 8'd8)) begin trg <= 1'b1; left <= 8'd8; end
+        else if (trg) begin left <= left - 8'd1; if (left == 8'd1) stp <= 1'b1; end
+    end
+end
+reg [23:0] pt = 0;
+reg [7:0] en = 0;
+reg [39:0] eq;
+reg [127:0] pg_r = 0;
+always @(posedge mclk) begin
+    pt <= pt + 24'd1;
+    eq <= er[ew + en + {7'd0, pt[3]}];
+    if (pt[23:4] == 20'd0 && pt[2:0] == 3'd7) pg_r <= pt[3] ? {pg_r[127:64], eq[39:8], eq[7:0], 24'd0} : {stp, 7'd0, en, eq[39:8], eq[7:0], 72'd0};
+    if (&pt) en <= en + 8'd2;
+end
+wire [127:0] dbg_all = pg_r;
+`elsif DDR3_DUMP
+// Pages of 14 bytes, 0.8 s each: row 1 = {source, word offset}, rows 2 to 8 = the words, low byte first in memory. Source 0: the CPU's last 256
+// jump targets (address bits 15:0; DEAD = end, frozen when the CPU enters ROM line 0AB0Fx although the sound CPU has left its boot ROM);
+// 1: ROM 0AA800-0AB7FF as loaded; 2: the first 2 KiB of audio RAM as written.
+wire [80:0] SMP_DBG;
+reg [15:0] jr [0:255]  /* synthesis syn_ramstyle="block_ram" */;
+reg [15:0] rm [0:2047] /* synthesis syn_ramstyle="block_ram" */;
+reg [7:0] al [0:1023]  /* synthesis syn_ramstyle="block_ram" */;
+reg [7:0] ah [0:1023]  /* synthesis syn_ramstyle="block_ram" */;
+reg [14:0] s_out = 0;
+reg [7:0] jw = 0;
+reg [15:0] la = 0, j0 = 0, j1 = 0, j2 = 0, j3 = 0;
+reg [1:0] frz = 0;
+wire cpu_rd = sysclkf_ce && rom_rd && !BSRAM_OE_N;
+wire jnew = cpu_rd && ROM_ADDR[15:0] != la && ROM_ADDR[15:0] != la + 16'd1 && ROM_ADDR[15:0] != j0 && ROM_ADDR[15:0] != j1 && ROM_ADDR[15:0] != j2 && ROM_ADDR[15:0] != j3;
+wire jwe = snes_resetn && ((jnew && frz == 2'd0) || frz == 2'd1);
+always @(posedge mclk) begin
+    if (jwe) jr[jw] <= frz == 2'd1 ? 16'hDEAD : ROM_ADDR[15:0];
+    if (!snes_resetn) begin s_out <= 0; frz <= 0; jw <= 0; end
+    else begin
+        if (SMP_DBG[16]) s_out <= SMP_DBG[15:0] >= 16'hFFC0 ? 15'd0 : s_out[14] ? s_out : s_out + 15'd1;
+        if (cpu_rd) la <= ROM_ADDR[15:0];
+        if (jnew) begin j0 <= ROM_ADDR[15:0]; j1 <= j0; j2 <= j1; j3 <= j2; end
+        if (jwe) jw <= jw + 8'd1;
+        if (frz == 2'd1) frz <= 2'd2;
+        else if (frz == 2'd0 && cpu_rd && s_out[14] && ROM_ADDR[22:4] == 19'h0AB0F) frz <= 2'd1;
+    end
+end
+always @(posedge mclk) if (rom_req == rom_req_ack && !loaded && !ld_empty && ld_wait == 2'd0 && ld_waddr >= 22'h055400 && ld_waddr < 22'h055C00) rm[{~ld_waddr[10], ld_waddr[9:0]}] <= ld_q;
+always @(posedge mclk) if (SMP_CE && ~ARAM_CE_N && ~ARAM_WE_N && ARAM_ADDR[15:11] == 5'd0 && !ARAM_ADDR[0]) al[ARAM_ADDR[10:1]] <= ARAM_D;
+always @(posedge mclk) if (SMP_CE && ~ARAM_CE_N && ~ARAM_WE_N && ARAM_ADDR[15:11] == 5'd0 &&  ARAM_ADDR[0]) ah[ARAM_ADDR[10:1]] <= ARAM_D;
+reg [23:0] pt = 0;
+reg [1:0] src = 0;
+reg [11:0] ofs = 0;
+reg [15:0] jq, rq, aq;
+reg [127:0] pg_r = 0;
+wire [11:0] ra = ofs + {9'd0, pt[5:3]};
+always @(posedge mclk) jq <= jr[ra[7:0]];
+always @(posedge mclk) rq <= rm[ra[10:0]];
+always @(posedge mclk) aq <= {al[ra[9:0]], ah[ra[9:0]]};
+always @(posedge mclk) begin
+    pt <= pt + 24'd1;
+    if (pt[23:6] == 18'd0 && pt[2:0] == 3'd7) pg_r <= pt[5:3] == 3'd7 ? {2'd0, src, ofs, pg_r[111:0]} : {pg_r[127:112], pg_r[95:0], src == 2'd0 ? jq : src == 2'd1 ? {rq[7:0], rq[15:8]} : aq};
+    if (&pt) begin
+        ofs <= ofs + 12'd7;
+        if (ofs + 12'd7 >= (src == 2'd0 ? 12'd256 : src == 2'd1 ? 12'd2048 : 12'd1024)) begin ofs <= 12'd0; src <= src == 2'd2 ? 2'd0 : src + 2'd1; end
+    end
+end
+wire [127:0] dbg_all = pg_r;
+`elsif DDR3_APU
+// Sound CPU handshake. Row 1: entries into the boot ROM, returns to it after a program ran; 2, 3: ports 0..3 as written by the main CPU; 4, 5:
+// as written by the sound CPU; 6, 7: checksum and number of the bytes of the first upload (the same on every run); 8: ports 0, 1 of the main
+// CPU before their last change.
+wire [80:0] SMP_DBG;
+reg [14:0] s_out = 0;
+reg [7:0] ipl_n = 0, ret_n = 0;
+reg s_ipl = 0, up1 = 0;
+reg [15:0] h = 0, hn = 0, pi = 0, pp = 0;
+always @(posedge mclk) begin
+    if (!snes_resetn) begin s_out <= 0; ipl_n <= 0; ret_n <= 0; s_ipl <= 0; up1 <= 0; h <= 0; hn <= 0; pi <= 0; pp <= 0; end
+    else begin
+        pi <= {SMP_DBG[24:17], SMP_DBG[32:25]};
+        if (pi != {SMP_DBG[24:17], SMP_DBG[32:25]}) pp <= pi;
+        if (SMP_DBG[16]) begin
+            s_out <= SMP_DBG[15:0] >= 16'hFFC0 ? 15'd0 : s_out[14] ? s_out : s_out + 15'd1;
+            if (s_out[14]) up1 <= 1'b1;
+            if (s_out[14] && SMP_DBG[15:0] >= 16'hFFC0) ret_n <= ret_n + 8'd1;
+            s_ipl <= SMP_DBG[15:0] == 16'hFFC0;
+            if (SMP_DBG[15:0] == 16'hFFC0 && !s_ipl) ipl_n <= ipl_n + 8'd1;
+        end
+        if (SMP_CE && ~ARAM_CE_N && ~ARAM_WE_N && ARAM_ADDR >= 16'h0200 && !up1 && s_out < 15'd8) begin
+            h <= {h[14:0], h[15]} + (ARAM_ADDR ^ {ARAM_D, ARAM_D}); hn <= hn + 16'd1;
+        end
+    end
+end
+wire [127:0] dbg_all = {ipl_n, ret_n, SMP_DBG[24:17], SMP_DBG[32:25], SMP_DBG[40:33], SMP_DBG[48:41], SMP_DBG[56:49], SMP_DBG[64:57], SMP_DBG[72:65], SMP_DBG[80:73], h, hn, pp};
 `elsif DDR3_TRACE
 wire [127:0] dbg_all = ddr_rows;
 `elsif DDR3_ONLY
@@ -1462,6 +1610,97 @@ always @(posedge mclk) begin
         if (((vwr && vwr_q && !sysclkf_ce && (rom_late || wram_late)) || (wram_wr_go && !wram_wr_r && rom_late)) && !(&lt_dma)) lt_dma <= lt_dma + 8'd1;
     end
 end
+`ifdef DDR3_CRASH
+// Every byte of WRAM against a copy of its parity (build without CHIP_DSPn), and the CPU's last jumps, frozen when it enters the ROM line
+// 0AB0Fx (Donkey Kong Country: wait for the sound CPU's boot ROM) although the sound CPU has left its boot ROM.
+// Row 1: reads of the reset vector, wrong WRAM reads; 2: first wrong address / 2; 3: {address bit 0, 7 bits of the cycles since the last write
+// anywhere}, the wrong byte; 4 to 8: last jumps, newest first (address bits 15:0); second page of LEDs: frozen.
+wire [80:0] SMP_DBG;
+reg pwd [0:131071] /* synthesis syn_ramstyle="block_ram" */;
+reg pwv [0:131071] /* synthesis syn_ramstyle="block_ram" */;
+reg pwd_q, pwv_q;
+always @(posedge mclk) begin if (sysclkf_ce && wram_wr) pwd[WRAM_ADDR] <= ^WRAM_D; pwd_q <= pwd[WRAM_ADDR]; end
+always @(posedge mclk) begin if (sysclkf_ce && wram_wr) pwv[WRAM_ADDR] <= 1'b1; pwv_q <= pwv[WRAM_ADDR]; end
+reg [7:0] pb_w = 0, n_rst = 0, pd_w = 0, pt_w = 0;
+reg [6:0] lw = 0;
+reg [15:0] pf_w = 0, la = 0;
+reg [79:0] jmp = 0;
+reg [14:0] s_out = 0;
+reg frz = 0;
+always @(posedge mclk) begin
+    if (!snes_resetn) begin pb_w <= 0; n_rst <= 0; s_out <= 0; frz <= 0; lw <= 0; end
+    else begin
+        if (SMP_DBG[16]) s_out <= SMP_DBG[15:0] >= 16'hFFC0 ? 15'd0 : s_out[14] ? s_out : s_out + 15'd1;
+        if (sysclkf_ce) lw <= (wram_wr && !WRAM_OE_N) ? 7'd0 : (&lw) ? lw : lw + 7'd1;
+        if (sysclkf_ce && wram_rd && !WRAM_OE_N && pwv_q && pwd_q != ^WRAM_Q) begin
+            if (pb_w == 0) begin pf_w <= WRAM_ADDR[16:1]; pd_w <= WRAM_Q; pt_w <= {WRAM_ADDR[0], lw}; end
+            if (!(&pb_w)) pb_w <= pb_w + 8'd1;
+        end
+        if (sysclkf_ce && rom_rd && !BSRAM_OE_N) begin
+            la <= ROM_ADDR[15:0];
+            if (ROM_ADDR[15:0] == 16'hFFFC && !(&n_rst)) n_rst <= n_rst + 8'd1;
+            if (!frz && ROM_ADDR[15:0] != la && ROM_ADDR[15:0] != la + 16'd1) jmp <= {jmp[63:0], ROM_ADDR[15:0]};
+            if (s_out[14] && ROM_ADDR[22:4] == 19'h0AB0F) frz <= 1'b1;
+        end
+    end
+end
+wire [127:0] dbg_all = {n_rst, pb_w, pf_w, pt_w, pd_w, jmp[15:0], jmp[31:16], jmp[47:32], jmp[63:48], jmp[79:64]};
+`else
+`ifdef DDR3_PARITY
+// Every byte of ARAM and VRAM and WRAM against a copy of its parity, with a "written" bit, in block RAM (build without CHIP_DSPn). Row 1: how
+// often the sound CPU entered its boot ROM, late ARAM slots; 2: first wrong ARAM address; 3: wrong ARAM reads, the first wrong byte; 4: first
+// wrong VRAM address (bit 15: high byte chip); 5: wrong VRAM and WRAM reads; 6: first wrong WRAM address / 2; 7, 8: lowest and highest address
+// of the sound CPU in the last 0.2 s.
+wire [80:0] SMP_DBG;
+reg [1:0] pa [0:65535]  /* synthesis syn_ramstyle="block_ram" */;
+reg [1:0] pv1 [0:32767] /* synthesis syn_ramstyle="block_ram" */;
+reg [1:0] pv2 [0:32767] /* synthesis syn_ramstyle="block_ram" */;
+reg [1:0] pa_q, pv1_q, pv2_q;
+always @(posedge mclk) begin if (SMP_CE && aram_wr) pa[ARAM_ADDR] <= {1'b1, ^ARAM_D}; pa_q <= pa[ARAM_ADDR]; end
+always @(posedge mclk) begin if (!VRAM1_WE_N) pv1[VRAM1_ADDR[14:0]] <= {1'b1, ^VRAM1_D}; pv1_q <= pv1[VRAM1_ADDR[14:0]]; end
+always @(posedge mclk) begin if (!VRAM2_WE_N) pv2[VRAM2_ADDR[14:0]] <= {1'b1, ^VRAM2_D}; pv2_q <= pv2[VRAM2_ADDR[14:0]]; end
+wire [1:0] pw_q = 2'b00;
+reg [7:0] pb_a = 0, pb_v = 0, pb_w = 0, pd_a = 0, ipl_n = 0;
+reg [15:0] pf_a = 0, pf_v = 0, pf_w = 0, s_lo = 0, s_hi = 0, r_lo = 0, r_hi = 0;
+reg [21:0] s_t = 0;
+reg s_ipl = 0;
+// VRAM: judged in the last cycle before the address changes
+reg [14:0] v1a = 0, v2a = 0;
+reg [3:0] v1n = 0, v2n = 0;
+reg v1x = 0, v2x = 0, vix = 0, voe = 0;
+wire v1e = VRAM1_ADDR[14:0] != v1a || !VRAM1_WE_N, v2e = VRAM2_ADDR[14:0] != v2a || !VRAM2_WE_N;
+wire v1b = v1e && v1x && !voe && (vix ? v1n >= 4'd9 : v1n >= 4'd3), v2b = v2e && v2x && !voe && (vix ? v2n >= 4'd9 : v2n >= 4'd3);
+always @(posedge mclk) begin
+    v1a <= VRAM1_ADDR[14:0]; v2a <= VRAM2_ADDR[14:0]; vix <= VRAM_IDLE; voe <= VRAM_OE_N;
+    v1n <= v1e ? 4'd0 : (&v1n) ? v1n : v1n + 4'd1;
+    v2n <= v2e ? 4'd0 : (&v2n) ? v2n : v2n + 4'd1;
+    v1x <= pv1_q[1] && pv1_q[0] != ^VRAM1_Q;
+    v2x <= pv2_q[1] && pv2_q[0] != ^VRAM2_Q;
+    if (!snes_resetn) begin pb_a <= 0; pb_v <= 0; pb_w <= 0; ipl_n <= 0; s_ipl <= 0; s_t <= 0; s_lo <= 16'hFFFF; s_hi <= 0; v1n <= 0; v2n <= 0; end
+    else begin
+        if (SMP_CE && aram_rd && pa_q[1] && pa_q[0] != ^ARAM_Q) begin
+            if (pb_a == 0) begin pf_a <= ARAM_ADDR; pd_a <= ARAM_Q; end
+            if (!(&pb_a)) pb_a <= pb_a + 8'd1;
+        end
+        if (v1b || v2b) begin
+            if (pb_v == 0) pf_v <= v1b ? {1'b0, v1a} : {1'b1, v2a};
+            if (!(&pb_v)) pb_v <= pb_v + 8'd1;
+        end
+        if (sysclkf_ce && wram_rd && !WRAM_OE_N && pw_q[1] && pw_q[0] != ^WRAM_Q) begin
+            if (pb_w == 0) pf_w <= WRAM_ADDR[16:1];
+            if (!(&pb_w)) pb_w <= pb_w + 8'd1;
+        end
+        s_t <= s_t + 22'd1;
+        if (s_t == 0) begin r_lo <= s_lo; r_hi <= s_hi; s_lo <= 16'hFFFF; s_hi <= 0; end
+        else if (SMP_DBG[16]) begin
+            if (SMP_DBG[15:0] < s_lo) s_lo <= SMP_DBG[15:0];
+            if (SMP_DBG[15:0] > s_hi) s_hi <= SMP_DBG[15:0];
+        end
+        if (SMP_DBG[16]) begin s_ipl <= SMP_DBG[15:0] == 16'hFFC0; if (SMP_DBG[15:0] == 16'hFFC0 && !s_ipl) ipl_n <= ipl_n + 8'd1; end
+    end
+end
+wire [127:0] dbg_all = {ipl_n, ddr_rows[15:8], pf_a, pb_a, pd_a, pf_v, pb_v, pb_w, pf_w, r_lo, r_hi};
+`else
 `ifdef DDR3_SHADOW
 // Copies in block RAM, with a "written" bit, of the save RAM (2 KiB) and of every 16th byte of WRAM and ARAM. Every read is compared
 // at the edge where it is used. Row 2: first wrong address (bit 15: ARAM, else the upper bits of a WRAM address), or of the save RAM if
@@ -1527,6 +1766,8 @@ wire [127:0] dbg_all = {ddr_rows[127:112], fst, bad_w, bad_a, bad_b, all_b, cpu_
 wire [127:0] dbg_all = {ddr_rows[127:112], sum_w, sum_r[0], sum_r[1], ddr_rows[63:48], lt_cpu, ddr_rows[39:32], lt_dma, ddr_rows[23:0]};
 `else
 wire [127:0] dbg_all = {ddr_rows[127:48], lt_cpu, ddr_rows[39:32], lt_dma, ddr_rows[23:0]};
+`endif
+`endif
 `endif
 `endif
 `else

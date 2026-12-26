@@ -60,6 +60,7 @@ entity SNES is
 		VRAM_WRB_N	: out std_logic;
 		VRAM_RD_N	: out std_logic;
 		VRAM_IDLE	: out std_logic;
+		SMP_DBG		: out std_logic_vector(80 downto 0);	-- sound CPU: ports, end of a cycle, address (diagnostic)
 
 		ARAM_ADDR	: out std_logic_vector(15 downto 0);
 		ARAM_D		: out std_logic_vector(7 downto 0);
@@ -156,7 +157,7 @@ architecture rtl of SNES is
 	signal BUSA_SEL : std_logic;
 	signal BUSB_SEL : std_logic;
 
-	signal BUSA_DO_BUF	: std_logic_vector(7 downto 0);
+	signal BUSA_ZERO, BUSA_ZERO_BUF	: std_logic;
 	signal BUSB_DO_BUF	: std_logic_vector(7 downto 0);
 	signal BUSA_SEL_BUF	: std_logic;
 	signal BUSB_SEL_BUF	: std_logic;
@@ -172,6 +173,7 @@ architecture rtl of SNES is
 
 	-- APU
 	signal SMP_CE: std_logic;
+	signal SMP_PORTS: std_logic_vector(63 downto 0);
 	signal SMP_A : std_logic_vector(15 downto 0);
 	signal SMP_DO : std_logic_vector(7 downto 0);
 	signal SMP_DI : std_logic_vector(7 downto 0);
@@ -217,6 +219,7 @@ architecture rtl of SNES is
 
 begin
 	SMP_CE_O <= SMP_CE;
+	SMP_DBG <= SMP_PORTS & (SMP_EN_F and SMP_CE) & SMP_A;
 	GENIE_DI <= CPU_DI;
 
 	GG_AVAILABLE <= '0';
@@ -274,7 +277,8 @@ begin
 					'1' when INT_CA(23 downto 16) >= x"40" and INT_CA(23 downto 16) <= x"7D" else
 					'1' when INT_CA(23 downto 16) >= x"C0" else
 					'0';
-	BUSA_DO <= x"00" when INT_CA(22) = '0' and (INT_CA(15 downto 8) = x"40" or INT_CA(15 downto 8) = x"42" or INT_CA(15 downto 8) = x"43") else DI;
+	BUSA_ZERO <= '1' when INT_CA(22) = '0' and (INT_CA(15 downto 8) = x"40" or INT_CA(15 downto 8) = x"42" or INT_CA(15 downto 8) = x"43") else '0';
+	BUSA_DO <= x"00" when BUSA_ZERO = '1' else DI;
 
 	BUSB_SEL <= '1' when INT_PA(7) = '0' or INT_PA(7 downto 2) = "100000" else '0';
 	BUSB_DO <= PPU_DO when INT_PA(7 downto 6) = "00" else
@@ -288,14 +292,17 @@ begin
 		if rising_edge(MCLK) then
 			INT_RAMSEL_N_BUF <= INT_RAMSEL_N;
 			BUSA_SEL_BUF <= BUSA_SEL;
-			BUSA_DO_BUF <= BUSA_DO;
+			BUSA_ZERO_BUF <= BUSA_ZERO;
 			BUSB_SEL_BUF <= BUSB_SEL;
 			BUSB_DO_BUF <= BUSB_DO;
 		end if;
 	end process;
 
+	-- Only the selection is registered, not the cartridge data: a copy taken one MCLK before the end of the cycle would be used by the
+	-- CPU, and a memory whose data arrives in the last MCLK (module DDR3) gives it a mix of the old and the new byte.
 	CPU_DI <= WRAM_DO when INT_RAMSEL_N_BUF = '0' else
-				 BUSA_DO_BUF when BUSA_SEL_BUF = '1' else
+				 x"00" when BUSA_SEL_BUF = '1' and BUSA_ZERO_BUF = '1' else
+				 DI when BUSA_SEL_BUF = '1' else
 				 BUSB_DO_BUF when BUSB_SEL_BUF = '1' else
 				 DI;
 
@@ -408,6 +415,7 @@ begin
 		CE				=> SMP_CE,
 		EN_R		   => SMP_EN_R,
 		EN_F		   => SMP_EN_F,
+		PORT_DBG		=> SMP_PORTS,
 		SYSCLKF_CE	=> INT_SYSCLKF_CE,
 
 		A				=> SMP_A,
