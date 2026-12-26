@@ -37,3 +37,5 @@
 
 `define WRAM_SD
 `define NO_STALL
+`define DDR3_DIAG
+`define DDR3_STRESS   // reset stress test instead of the game: see sdram_snes_ddr3.v

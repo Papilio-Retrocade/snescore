@@ -102,20 +102,11 @@ module sdram_snes_ddr3
 
     output wire       ready,
 
-    // built-in DDR3 self test (static after it finishes; sampled by the debug overlay)
-    output reg        bist_done,
-    output reg  [7:0] bist_err,
-    output reg [15:0] bist_bad,
-    output      [7:0] bist_cal,
-    output      [7:0] bist_wstep,
-    output reg [15:0] bist_g0,
-    output reg [15:0] bist_g1,
-    output reg [31:0] sweep_ok,
-    output [7:0] bist_off,
-    output reg [1:0] mask_ok,
-    output reg [13:0] retry_cnt,
-    output reg [7:0] live_err,
-    output reg [15:0] live_cnt
+    // debug overlay: 8 rows of 16 bits, row 0 in the top bits (pclk domain, slow or static)
+    output reg [127:0] dbg_rows,
+    output             dbg_ok,       // DDR3 passed its self test at boot and no live check has failed since
+    output       [3:0] dbg_page,     // stress test only: which page the rows show
+    output             dbg_done      // stress test finished
 );
 
 // ---------------------------------------------------------------- SDRAM: ARAM and VRAM
@@ -153,9 +144,9 @@ sdram_snes #(.FREQ(FREQ)) sd (
 );
 
 // ---------------------------------------------------------------- DDR3 PLL and controller
-wire pclk, fclk4, ckp, pll_lock;
+wire pclk, fclk4, pll_lock;
 Gowin_rPLL_ddr3 pll (
-    .clkin(clk27), .clkout(fclk4), .clkoutp(ckp), .clkoutd(pclk), .lock(pll_lock)
+    .clkin(clk27), .clkout(fclk4), .clkoutp(), .clkoutd(pclk), .lock(pll_lock)
 );
 
 reg [15:0] rstcnt = 16'd0;
@@ -171,24 +162,32 @@ reg [15:0] din;
 reg [1:0] be = 2'b11;
 wire [127:0] dout128;
 wire [15:0] dout;
-wire data_ready, busy, wl_done, rc_done;
-wire [7:0] wstep;
-reg [7:0] final_off = 8'd0;
-wire [7:0] dll_off;
-assign bist_off = final_off;
-wire [1:0] rclkpos;
-wire [2:0] rclksel;
+wire data_ready, busy, wl_done;
+wire [15:0] wstep;
+wire [7:0] dll_step;
+reg [9:0] rc_val = 10'd0;            // {lane 1 pos, sel, lane 0 pos, sel}
+reg rc_load = 1'b0;
+reg adj_hold = 1'b1;
+reg dll_hold = 1'b0;
 wire [63:0] ddr_debug;
 wire [12:0] a13;
 assign DDR3_A = {1'b0, a13};
 
+reg ctl_resetn = 1'b0;              // resets only the DDR3 block (DLL, SERDES, DRAM), as often as needed
+reg stop_en = 1'b1;
+reg [1:0] stop_ph = 2'd0;
+reg [7:0] dll_off = 8'd0;
+reg ck_inv = 1'b0;
+reg wr_early = 1'b0;
+wire phy_up;
+
 ddr3_controller #(.ROW_WIDTH(13), .COL_WIDTH(10)) u_ddr3 (
-    .pclk(pclk), .fclk(fclk4), .ck(ckp), .resetn(ddr_resetn & pll_lock),
+    .pclk(pclk), .fclk(fclk4), .resetn(ctl_resetn),
     .addr(addr), .rd(rd), .wr(wr), .refresh(refresh),
     .din(din), .be(be), .dout128(dout128), .dout(dout), .data_ready(data_ready), .busy(busy),
     .write_level_done(wl_done), .wstep(wstep),
-    .read_calib_done(rc_done), .rclkpos(rclkpos), .rclksel(rclksel),
-    .rc_ovr(1'b0), .rc_pos(2'd0), .rc_sel(3'd0), .dll_off(dll_off),
+    .rc_val(rc_val), .rc_load(rc_load), .adj_hold(adj_hold), .dll_hold(dll_hold),
+    .stop_en(stop_en), .stop_ph(stop_ph), .ck_inv(ck_inv), .wr_early(wr_early), .phy_up(phy_up), .dll_off(dll_off), .dll_step(dll_step),
     .debug(ddr_debug),
     .DDR3_nRESET(DDR3_nRESET), .DDR3_DQ(DDR3_DQ), .DDR3_DQS(DDR3_DQS), .DDR3_A(a13),
     .DDR3_BA(DDR3_BA), .DDR3_nCS(), .DDR3_nWE(DDR3_nWE), .DDR3_nRAS(DDR3_nRAS),
@@ -206,41 +205,9 @@ wire [3:0] req_in = {rv_req, bsram_req, wram_req, rom_req};
 `endif
 always @(posedge pclk) begin req_a <= req_in; req_b <= req_a; end
 reg [3:0] ack;                  // acknowledged toggles (pclk domain)
-assign bist_wstep = wstep;
-assign bist_cal = {rclksel, rclkpos, wl_done, rc_done, init_done};
 
 // pclk-domain ack toggles; the data registers settle before these change
 reg rom_ack_p = 1'b0, wram_ack_p = 1'b0, bsram_ack_p = 1'b0, rv_ack_p = 1'b0;
-
-// ---------------------------------------------------------------- arbiter
-localparam S_MT = 4'd13, S_VER = 4'd14, S_LR = 4'd11, S_PICK = 4'd12;
-localparam S_WAIT = 4'd0, S_ISSUE = 4'd1, S_RUN = 4'd2, S_REF = 4'd3, S_ACK = 4'd4, S_MUX = 4'd5,
-           S_BW = 4'd6, S_BWW = 4'd7, S_BR = 4'd8, S_BRW = 4'd9, S_BCMP = 4'd10;
-reg [3:0] st = S_WAIT;
-reg [8:0] bi = 9'd0;                 // self test word index (0..255 write, 256..511 read)
-wire [15:0] bpat = {bi[7:0] ^ 8'h5A, bi[7:0] + 8'h3C};
-reg bphase = 1'b0;
-reg [5:0] sw = 6'd0;                 // read-phase sweep index: 0..31 = {pos,sel} override, 32 = calibrated values
-reg sw_bad = 1'b0; reg sweep_fin = 1'b0;
-reg [15:0] rdat_a = 16'd0; reg vr_have = 1'b0; reg [2:0] vr_n = 3'd0;
-reg [7:0] gap = 8'd0;
-reg mtp = 1'b0; reg [2:0] mt = 3'd0; reg live = 1'b0; reg lc_due = 1'b0; reg [7:0] lc = 8'd0; reg [8:0] lc_t = 9'd0;
-initial begin retry_cnt = 14'd0; mask_ok = 2'd0; live_err = 8'd0; live_cnt = 16'd0; end
-reg [5:0] pk = 6'd0; reg [5:0] run = 6'd0, best = 6'd0, bstart = 6'd0, rstart = 6'd0;
-wire [7:0] sw_off = ({3'b000, sw[4:0]} - 8'd16) << 1;      // -32..+30 steps of ~0.025 ns
-assign dll_off = sw[5] ? final_off : sw_off;
-initial sweep_ok = 32'd0;
-initial begin bist_g0 = 16'd0; bist_g1 = 16'd0; bist_done = 1'b0; bist_err = 8'd0; bist_bad = 16'd0; end
-reg [1:0] ch;
-reg [1:0] rr = 2'd0;
-reg [9:0] rtimer = 10'd0;
-reg refresh_due = 1'b0;
-reg [7:0] age;
-reg is_rd;
-reg got;
-reg [15:0] rdat;
-reg init_done = 1'b0;
-wire [3:0] pend = req_b ^ ack;
 
 function [25:0] ch_addr(input [1:0] c);
     case (c)
@@ -275,170 +242,331 @@ function [1:0] ch_be(input [1:0] c);
     endcase
 endfunction
 
-// Pipelined round robin
-reg [3:0] pend_q;
-reg [1:0] pick_q;
-reg       found_q;
-reg [1:0] settle;
-wire [7:0] pend2 = {pend_q, pend_q};
-wire [3:0] rot = pend2[rr +: 4];
-reg [1:0] kfirst;
-reg       kany;
-integer k;
+// ---------------------------------------------------------------- boot: calibrate, self test, retry
+// Self test: 2 passes (pattern, inverted pattern) of 256 words, then 5 byte-mask steps. Words 0..25 have a single
+// address bit set and word 26 is address 0, so a stuck or late address line aliases with word 26. The rest scatter over
+// all banks, rows and columns. A failed test resets the DDR3 block and tries again with the next restart phase.
+localparam B_RST = 4'd0, B_CAL = 4'd1, B_ISSUE = 4'd2, B_WAIT = 4'd3, B_CHK = 4'd4, B_NEXT = 4'd5, B_END = 4'd6,
+           B_RUN = 4'd7, B_REF = 4'd8, B_TW = 4'd9, B_TWW = 4'd10, B_TL = 4'd11, B_TR = 4'd12, B_TRW = 4'd13, B_TC = 4'd14,
+           B_TP = 4'd15;
+reg [3:0] bs = B_RST;
+reg [20:0] bt = 21'd0;              // state timer
+reg [9:0]  bn = 10'd0;              // {pass, read, word}
+reg        bmask = 1'b0;            // byte-mask phase
+reg [2:0]  mt = 3'd0;
+reg [15:0] berr = 16'd0, bbad = 16'd0;
+reg        bto = 1'b0;              // calibration timed out
+reg [1:0]  mask_ok = 2'd0;
+reg [9:0]  attempts = 10'd0;
+reg        init_done = 1'b0;
+reg [15:0] bfirst;
+reg  [4:0] lc = 5'd4;               // live check word: bank 7, 32 rows, still holding the second test pattern
+wire [7:0] bi = init_done ? {lc, 3'd7} : bn[7:0];
+wire [15:0] bpat = {bi, ~bi} ^ 16'h5A3C ^ {16{bn[9] | init_done}};
+reg  [25:0] baddr;
 always @* begin
-    kany = 1'b0; kfirst = 2'd0;
-    for (k = 3; k >= 0; k = k - 1)
-        if (rot[k]) begin kany = 1'b1; kfirst = k; end
+    if (bi < 8'd26)       baddr = 26'd1 << bi[4:0];
+    else if (bi == 8'd26) baddr = 26'd0;
+    else if (bi < 8'd32)  baddr = 26'd7 << (bi[4:0] - 5'd27);
+    else                  baddr = {bi[2:0], bi[7:3], bi[7:0], bi[4:0], bi[7:3]};
+end
+// Read training: write 16 words, then read them with all 32 gate positions and note which ones work for each byte lane.
+// Each lane gets the centre of its longest run of good positions.
+reg [5:0]  tk = 6'd0;
+reg [3:0]  tw = 4'd0;
+reg [1:0]  tbad = 2'b00;            // {lane 1, lane 0}
+reg [31:0] ok0 = 32'd0, ok1 = 32'd0;
+reg [5:0]  run0 = 6'd0, best0 = 6'd0, run1 = 6'd0, best1 = 6'd0;
+reg [4:0]  end0 = 5'd0, end1 = 5'd0;
+reg        tfin = 1'b0;
+reg        tpass = 1'b0;            // the first pass after a move only flushes the read path
+wire [15:0] tpat = {~tw, tw, tw, ~tw} ^ 16'h6996;
+wire [4:0] mid0 = end0 - best0[5:1];
+wire [4:0] mid1 = end1 - best1[5:1];
+wire test_ok = !bto && berr == 16'd0 && mask_ok == 2'b11;
+
+reg [7:0] lat = 8'd0, lat_max = 8'd0, lat_last = 8'd0;   // pclk from request seen to data, ROM and BSRAM
+
+`ifdef DDR3_DIAG
+// Raw read dump, 16 pages of 8 rows. Word 2 of the training pattern (good = BBBB, word n reads as four times n ^ 9) read at each gate position:
+// pages 0-3 positions 0-31 with the DLL step free, pages 4-7 the same with it held, pages 8-14 the 8 burst words at
+// positions 8-14 (DLL free), page 15 misc: dll_step free/held, ok1, ok0 (DLL free), wstep, error count, bad bits.
+reg dcfg = 1'b0, ddone = 1'b0;
+reg [15:0] dm[0:127];
+reg [127:0] dsh; reg [3:0] dk = 4'd0; reg [6:0] dwa; reg [7:0] dsa, dsb;
+reg [6:0] dra = 7'd0, drb; reg [15:0] drd;
+reg [15:0] misc[0:7];
+reg [3:0] page = 4'd0; reg [26:0] pgt = 27'd0;
+always @(posedge pclk) begin pgt <= pgt + 27'd1; if (&pgt[25:0]) page <= page + 4'd1; end
+assign dbg_page = page; assign dbg_ok = 1'b0; assign dbg_done = ddone;
+always @(posedge pclk) begin
+    dra <= {page, dra[2:0] + 3'd1}; drb <= dra;
+    drd <= (dra[6:3] == 4'd15) ? misc[dra[2:0]] : dm[dra];
+    if (drb[6:3] == page) dbg_rows[8'd127 - {drb[2:0], 4'd0} -: 16] <= drd;
 end
 always @(posedge pclk) begin
-    pend_q  <= pend;
-    found_q <= kany;
-    pick_q  <= rr + kfirst;          // 2-bit wrap = modulo 4
+    if (bs == B_TRW && data_ready && tpass && tw == 4'd2) begin
+        dm[{1'b0, dcfg, tk[4:0]}] <= dout; dsh <= dout128;
+        if (!dcfg && tk >= 6'd8 && tk <= 6'd14) dk <= 4'd8;
+        dwa <= {1'b1, tk[2:0], 3'd0};
+    end else if (dk != 4'd0) begin
+        dm[dwa] <= dsh[127:112]; dsh <= {dsh[111:0], 16'd0}; dwa <= dwa + 7'd1; dk <= dk - 4'd1;
+    end
 end
-wire found = found_q & (settle == 2'd0);
-wire [1:0] pick = pick_q;
+`elsif DDR3_STRESS
+// Reset stress test: 250 DDR3 resets for each of 8 start-up variants, all in one bitstream, so placement is identical.
+//   bit 0: DQS clocks not held while write leveling and read training change a delay, bit 1: restart phase 0 or 2,
+//   bit 2: fclk keeps running while the SERDES reset is released
+localparam [7:0] LOOPS = 8'd250;
+reg [2:0] cfg = 3'd0; reg [7:0] loop_n = 8'd0; reg stress_done = 1'b0;
+reg [7:0] s_fail[0:7]; reg [7:0] s_to[0:7]; reg [15:0] s_bad[0:7]; reg [15:0] s_cal[0:7]; reg [15:0] s_w0[0:7]; reg [15:0] s_w1[0:7]; reg [15:0] s_ok0[0:7];
+integer q;
+initial for (q = 0; q < 8; q = q + 1) begin s_fail[q]=0; s_to[q]=0; s_bad[q]=0; s_ok0[q]=16'hFFFF; s_cal[q]=0; s_w0[q]=16'hFFFF; s_w1[q]=0; end
+reg [27:0] pgt = 28'd0;
+always @(posedge pclk) pgt <= pgt + 28'd1;
+// 0.67 s per page: 0 {fail, timeout}, 1 bad bits, 2 and 4 gate positions 21..6 good in every run, lane 0 and lane 1,
+// 3 last run {phy_up, wl_done, 4'b0, rc_val}, 5 last run wstep {lane 1, lane 0},
+// 6 and 7 as page 0
+reg [2:0] page = 3'd0; reg pgd = 1'b0;
+always @(posedge pclk) begin pgd <= pgt[26]; if (pgd != pgt[26]) page <= page + 3'd1; end
+assign dbg_page = {1'b0, page};
+assign dbg_ok = 1'b0;
+assign dbg_done = stress_done;
+reg [2:0] rsel = 3'd0;              // one row is refreshed per pclk; row n = variant n
+reg [15:0] rowv;
+always @(posedge pclk) begin
+    rsel <= rsel + 3'd1;
+    rowv <= (page == 3'd1) ? s_bad[rsel] : (page == 3'd3) ? s_cal[rsel] : (page == 3'd4) ? s_w0[rsel] : (page == 3'd5) ? s_w1[rsel] : (page == 3'd2) ? s_ok0[rsel] : {s_fail[rsel], s_to[rsel]};
+    dbg_rows[8'd127 - {(rsel - 3'd1), 4'd0} -: 16] <= rowv;
+end
+`else
+reg [15:0] live_n = 16'd0; reg [7:0] live_err = 8'd0;
+assign dbg_page = 4'd0;
+assign dbg_ok = dbg_rows[127];
+assign dbg_done = init_done;
+always @(posedge pclk) dbg_rows <= {
+    init_done && live_err == 8'd0, mask_ok, stop_ph, 1'b0, attempts,
+    berr,
+    bbad,
+    bto, wl_done, 4'd0, rc_val,
+    wstep,
+    live_err, live_n[15:8],
+    lat_max, lat_last,
+    16'd0 };                        // the top level shows the last ROM address here
+`endif
+
+reg [9:0] rtimer = 10'd0;
+reg refresh_due = 1'b0;
+
+// ---------------------------------------------------------------- run: arbiter
+reg [1:0] ch = 2'd0;
+reg is_rd = 1'b0, live = 1'b0;
+reg [1:0] rs = 2'd0;                // 0 idle, 1 issue, 2 wait, 3 settle
+reg [9:0] lc_t = 10'd0;
+wire [3:0] pend = req_b ^ ack;
+reg [2:0] rset = 3'd0;
 
 always @(posedge pclk) begin
-    wr <= 1'b0; rd <= 1'b0; refresh <= 1'b0;
+    wr <= 1'b0; rd <= 1'b0; refresh <= 1'b0; rc_load <= 1'b0;
     if (!ddr_resetn) begin
-        settle <= 2'd0; st <= S_WAIT; ack <= req_b; rtimer <= 10'd0; refresh_due <= 1'b0; init_done <= 1'b0;
-        be <= 2'b11; bphase <= 1'b0; bi <= 9'd0; sw <= 6'd0; sw_bad <= 1'b0; sweep_fin <= 1'b0; final_off <= 8'd0; pk <= 6'd0; run <= 6'd0; best <= 6'd0; bstart <= 6'd0; rstart <= 6'd0; gap <= 8'd0; live <= 1'b0; vr_have <= 1'b0; vr_n <= 3'd0; retry_cnt <= 14'd0; mtp <= 1'b0; mt <= 3'd0; mask_ok <= 2'd0; lc_due <= 1'b0; lc <= 8'd0; lc_t <= 9'd0; live_err <= 8'd0; live_cnt <= 16'd0; sweep_ok <= 32'd0; bist_done <= 1'b0; bist_err <= 8'd0; bist_bad <= 16'd0;
+        bs <= B_RST; bt <= 21'd0; ctl_resetn <= 1'b0; init_done <= 1'b0; attempts <= 10'd0; stop_ph <= 2'd0; stop_en <= 1'b1;
+        dll_off <= 8'd0; ack <= req_b; rs <= 2'd0;
         rom_ack_p <= 1'b0; wram_ack_p <= 1'b0; bsram_ack_p <= 1'b0; rv_ack_p <= 1'b0;
+        rtimer <= 10'd0; refresh_due <= 1'b0;
     end else begin
-        if (settle != 2'd0) settle <= settle - 2'd1;
-        if (gap != 8'd0) gap <= gap - 8'd1;
-        lc_t <= lc_t + 9'd1; if (lc_t == 9'd511) lc_due <= 1'b1;
+        bt <= bt + 21'd1;
         if (rtimer == 10'd700) refresh_due <= 1'b1; else rtimer <= rtimer + 10'd1;
-        case (st)
-        S_WAIT: if (!busy) begin
-            init_done <= wl_done & rc_done;
-            if (refresh_due) begin
-                refresh <= 1'b1; refresh_due <= 1'b0; rtimer <= 10'd0;
-                st <= S_REF; age <= 8'd0;
-            end else if (!bist_done && wl_done && rc_done && sw == 6'd31 && sweep_fin) begin
-                st <= S_PICK;
-            end else if (!bist_done && wl_done && rc_done && gap == 8'd0) begin
-                st <= (bi[8]) ? S_BR : S_BW;
-            end else if (found && wl_done && rc_done) begin
-                ch <= pick; rr <= pick + 2'd1;
-                st <= S_MUX;
-            end else if (bist_done && mt != 3'd5) begin
-                st <= S_MT;
-            end else if (bist_done && lc_due) begin
-                lc_due <= 1'b0; st <= S_LR;
-            end
-        end
-        S_MUX: begin
-            addr <= ch_addr(ch); din <= ch_din(ch); is_rd <= !ch_we(ch);
-            be <= ch_we(ch) ? ch_be(ch) : 2'b11;
-            st <= S_ISSUE;
-        end
-        S_ISSUE: begin
-            if (is_rd) rd <= 1'b1; else wr <= 1'b1;
-            st <= S_RUN; age <= 8'd0; got <= 1'b0;
-        end
-        S_REF: begin
-            age <= age + 8'd1;
-            if (age >= 8'd1 && !busy) st <= S_WAIT;
-        end
-        S_RUN: begin
-            age <= age + 8'd1;
-            if (is_rd && data_ready) begin got <= 1'b1; rdat <= dout; end
-            if (age >= 8'd1 && !busy && (!is_rd || got)) st <= (is_rd && !live && !mtp && !bphase) ? S_VER : S_ACK;
-        end
-        S_PICK: begin  // longest run of passing offsets -> centre
-            if (pk < 6'd32) begin
-                if (sweep_ok[pk[4:0]]) begin
-                    if (run == 6'd0) rstart <= pk;
-                    run <= run + 6'd1;
-                    if (run + 6'd1 > best) begin best <= run + 6'd1; bstart <= (run == 6'd0) ? pk : rstart; end
-                end else run <= 6'd0;
-                pk <= pk + 6'd1;
-            end else begin
-                final_off <= ({3'b000, bstart[4:0]} + {3'b000, best[5:1]} - 8'd16) << 1;
-                if (best == 6'd0) final_off <= 8'd0;
-                sw <= 6'd32; bi <= 9'd0; sweep_fin <= 1'b0; st <= S_WAIT;
-            end
-        end
-        S_VER: begin  // verified read: accept when two consecutive reads agree (max 6 tries)
-            if (!vr_have) begin rdat_a <= rdat; vr_have <= 1'b1; st <= S_ISSUE; end
-            else if (rdat == rdat_a || vr_n == 3'd6) begin vr_have <= 1'b0; vr_n <= 3'd0; st <= S_ACK; end
-            else begin
-                rdat_a <= rdat; vr_n <= vr_n + 3'd1; st <= S_ISSUE;
-                if (retry_cnt != 14'h3FFF) retry_cnt <= retry_cnt + 14'd1;
-            end
-        end
-        S_MT: begin  // byte-mask test at bank 7 word 0x100: full write, low-byte write, read, high-byte write, read
-            addr <= {3'd7, 15'd0, 8'h00} | 26'h100; mtp <= 1'b1; live <= 1'b0; bphase <= 1'b0;
-            case (mt)
-                3'd0: begin din <= 16'h1234; be <= 2'b11; is_rd <= 1'b0; end
-                3'd1: begin din <= 16'hABCD; be <= 2'b01; is_rd <= 1'b0; end
-                3'd2: begin be <= 2'b11; is_rd <= 1'b1; end
-                3'd3: begin din <= 16'h5678; be <= 2'b10; is_rd <= 1'b0; end
-                default: begin be <= 2'b11; is_rd <= 1'b1; end
-            endcase
-            st <= S_ISSUE;
-        end
-        S_LR: begin  // live check: read back one self-test word while the core runs
-            addr <= {3'd7, 15'd0, 8'd0} | {18'd0, lc}; is_rd <= 1'b1; be <= 2'b11; live <= 1'b1; bphase <= 1'b0;
-            st <= S_ISSUE;
-        end
-        S_ACK: if (mtp) begin
-            settle <= 2'd2; mtp <= 1'b0; be <= 2'b11;
-            if (mt == 3'd2) mask_ok[0] <= (rdat == 16'h12CD);
-            if (mt == 3'd4) mask_ok[1] <= (rdat == 16'h56CD);
-            mt <= mt + 3'd1;
-            st <= S_WAIT;
-        end else if (live) begin
-            settle <= 2'd2; live <= 1'b0;
-            if (rdat != {lc ^ 8'h5A, lc + 8'h3C} && live_err != 8'hFF) live_err <= live_err + 8'd1;
-            if (live_cnt != 16'hFFFF) live_cnt <= live_cnt + 16'd1;
-            lc <= lc + 8'd1;
-            st <= S_WAIT;
-        end else if (bphase) begin
-            settle <= 2'd2; be <= 2'b11; bphase <= 1'b0; gap <= 8'd120;
-            if (is_rd) begin
-                if (bi[7:0] == 8'd0) bist_g0 <= rdat;
-                if (bi[7:0] == 8'd1) bist_g1 <= rdat;
-                if (rdat != bpat) begin
-                    if (sw[5]) begin
-                        if (bist_err != 8'hFF) bist_err <= bist_err + 8'd1;
-                        bist_bad <= bist_bad | (rdat ^ bpat);   // which bits ever differ
-                    end else sw_bad <= 1'b1;
-                end
-                if (bi == 9'h1FF) begin
-                    if (sw[5]) bist_done <= 1'b1;
-                    else begin
-                        sweep_ok[sw[4:0]] <= !(sw_bad || rdat != bpat);
-                        sw_bad <= 1'b0;
-                        if (sw[4:0] == 5'd31) begin sweep_fin <= 1'b1; pk <= 6'd0; run <= 6'd0; best <= 6'd0; bstart <= 6'd0; rstart <= 6'd0; end
-                        else sw <= sw + 6'd1;
-                    end
-                end
-            end
-            bi <= (bi == 9'h1FF) ? 9'd0 : bi + 9'd1;
-            st <= S_WAIT;
-        end else begin
-            settle <= 2'd2;
+        case (bs)
+        B_RST: begin
+            ctl_resetn <= 1'b0;
+`ifdef DDR3_DIAG
+            dll_hold <= dcfg;
+`elsif DDR3_STRESS
+            stop_en <= ~cfg[2]; stop_ph <= {cfg[1], 1'b0}; adj_hold <= ~cfg[0];
+`endif
+            bn <= 10'd0; berr <= 16'd0; bbad <= 16'd0; bto <= 1'b0; mask_ok <= 2'd0; bmask <= 1'b0; mt <= 3'd0;
             be <= 2'b11;
-            ack[ch] <= req_b[ch];
-            case (ch)
-                2'd0: begin rom_dout <= rdat;   rom_ack_p <= req_b[0]; end
-                2'd1: begin wram_dout_d <= rdat;  wram_ack_p <= req_b[1]; end
-                2'd2: begin bsram_dout <= rdat; bsram_ack_p <= req_b[2]; end
-                default: begin rv_dout <= rdat; rv_ack_p <= req_b[3]; end
+            if (bt[8]) begin ctl_resetn <= 1'b1; bt <= 21'd0; bs <= B_CAL; end
+        end
+        B_CAL: begin
+            tw <= 4'd0; tk <= 6'd0; tbad <= 2'b00; tfin <= 1'b0; tpass <= 1'b0; ok0 <= 32'd0; ok1 <= 32'd0;
+            run0 <= 6'd0; best0 <= 6'd0; run1 <= 6'd0; best1 <= 6'd0;
+            if (bt[4] && !busy && wl_done) begin bs <= B_TW; bt <= 21'd0; end
+            else if (bt[20]) begin bto <= 1'b1; bs <= B_END; end        // 10 ms: write leveling is stuck
+        end
+        B_TW: begin                 // write word tw
+            addr <= {3'd7, 13'h0AAA, 6'd0, tw}; din <= tpat; be <= 2'b11; wr <= 1'b1; bt <= 21'd0; bs <= B_TWW;
+        end
+        B_TWW: if (bt[1] && !busy) begin
+            tw <= tw + 4'd1; bs <= (tw == 4'd15) ? B_TL : B_TW;
+        end
+        B_TL: begin                 // move both lanes to position tk, or to their final positions
+            rc_val <= tfin ? {mid1, mid0} : {tk[4:0], tk[4:0]};
+            rc_load <= 1'b1; bt <= 21'd0; bs <= B_TR;
+        end
+        B_TR: if (bt[5]) begin
+            if (tfin) begin bs <= B_ISSUE; bt <= 21'd0; end
+            else begin addr <= {3'd7, 13'h0AAA, 6'd0, tw}; rd <= 1'b1; bt <= 21'd0; bs <= B_TRW; end
+        end
+        B_TRW: begin
+            if (data_ready) bfirst <= dout;
+            if (bt[1] && !busy) begin
+                if (tpass) tbad <= tbad | {bfirst[15:8] != tpat[15:8], bfirst[7:0] != tpat[7:0]};
+                tw <= tw + 4'd1;
+                bt <= 21'd16;       // the read path is idle for 16 pclk between reads
+                if (tw == 4'd15) tpass <= ~tpass;
+                bs <= (tw == 4'd15 && tpass) ? B_TC : B_TR;
+            end
+        end
+        B_TC: begin
+            ok0[tk[4:0]] <= !tbad[0]; ok1[tk[4:0]] <= !tbad[1]; tbad <= 2'b00;
+            if (tbad[0]) run0 <= 6'd0;
+            else begin run0 <= run0 + 6'd1; if (run0 >= best0) begin best0 <= run0 + 6'd1; end0 <= tk[4:0]; end end
+            if (tbad[1]) run1 <= 6'd0;
+            else begin run1 <= run1 + 6'd1; if (run1 >= best1) begin best1 <= run1 + 6'd1; end1 <= tk[4:0]; end end
+            tk <= tk + 6'd1;
+            bs <= (tk == 6'd31) ? B_TP : B_TL;
+        end
+        B_TP: begin
+            tfin <= 1'b1;
+            if (best0 == 6'd0 || best1 == 6'd0) begin berr <= 16'hFFFF; bs <= B_END; end   // a lane has no good position
+            else bs <= B_TL;
+        end
+        B_ISSUE: if (!busy) begin
+            bt <= 21'd0;
+            if (refresh_due) begin refresh <= 1'b1; refresh_due <= 1'b0; rtimer <= 10'd0; bs <= B_REF; end
+            else if (bmask) begin
+                addr <= 26'h2A5_5A5A & 26'h3FF_FFFF;
+                case (mt)
+                    3'd0: begin din <= 16'h1234; be <= 2'b11; wr <= 1'b1; is_rd <= 1'b0; end
+                    3'd1: begin din <= 16'hABCD; be <= 2'b01; wr <= 1'b1; is_rd <= 1'b0; end
+                    3'd2: begin be <= 2'b11; rd <= 1'b1; is_rd <= 1'b1; end
+                    3'd3: begin din <= 16'h5678; be <= 2'b10; wr <= 1'b1; is_rd <= 1'b0; end
+                    default: begin be <= 2'b11; rd <= 1'b1; is_rd <= 1'b1; end
+                endcase
+                bs <= B_WAIT;
+            end else begin
+                addr <= baddr; din <= bpat; be <= 2'b11; is_rd <= bn[8];
+                if (bn[8]) rd <= 1'b1; else wr <= 1'b1;
+                bs <= B_WAIT;
+            end
+        end
+        B_REF: if (bt[1] && !busy) bs <= B_ISSUE;
+        B_WAIT: begin
+            if (is_rd && data_ready) bfirst <= dout;
+            if (bt[1] && !busy) bs <= is_rd ? B_CHK : B_NEXT;
+        end
+        B_CHK: begin
+            bs <= B_NEXT;
+            if (bmask) begin
+                if (mt == 3'd2) mask_ok[0] <= (bfirst == 16'h12CD);
+                else            mask_ok[1] <= (bfirst == 16'h56CD);
+            end else if (bfirst != bpat) begin
+                if (berr != 16'hFFFF) berr <= berr + 16'd1;
+                bbad <= bbad | (bfirst ^ bpat);
+            end
+        end
+        B_NEXT: begin
+            bs <= B_ISSUE;
+            if (bmask) begin
+                mt <= mt + 3'd1;
+                if (mt == 3'd4) begin bs <= B_END; be <= 2'b11; end
+            end else begin
+                bn <= bn + 10'd1;
+                if (&bn) bmask <= 1'b1;
+            end
+        end
+        B_END: begin
+            bt <= 21'd0;
+`ifdef DDR3_DIAG
+            if (!ddone) begin
+                dcfg <= 1'b1; ddone <= dcfg; bs <= B_RST;
+                if (dcfg) misc[0][7:0] <= dll_step; else begin
+                    misc[0][15:8] <= dll_step; misc[1] <= ok1[31:16]; misc[2] <= ok1[15:0]; misc[3] <= ok0[31:16];
+                    misc[4] <= ok0[15:0]; misc[5] <= wstep; misc[6] <= berr; misc[7] <= bbad;
+                end
+            end
+`elsif DDR3_STRESS
+            if (!stress_done) begin
+                s_cal[cfg] <= {phy_up, wl_done, 4'd0, rc_val}; s_w1[cfg] <= wstep;
+                if (!test_ok) s_fail[cfg] <= s_fail[cfg] + 8'd1;
+                if (bto)      s_to[cfg]   <= s_to[cfg] + 8'd1;
+                else begin
+                    s_bad[cfg]  <= s_bad[cfg] | bbad;
+                    s_ok0[cfg]  <= s_ok0[cfg] & ok0[21:6];
+                    s_w0[cfg]   <= s_w0[cfg]  & ok1[21:6];
+                end
+                if (loop_n == LOOPS - 8'd1) begin
+                    loop_n <= 8'd0; cfg <= cfg + 3'd1;
+                    if (cfg == 3'd7) stress_done <= 1'b1;
+                end else loop_n <= loop_n + 8'd1;
+                bs <= B_RST;
+            end
+`else
+            if (test_ok) begin init_done <= 1'b1; bs <= B_RUN; end
+            else begin
+                attempts <= (&attempts) ? attempts : attempts + 10'd1;
+                stop_ph <= stop_ph + 2'd1;
+                bs <= B_RST;
+            end
+`endif
+        end
+        B_RUN: begin
+            // ROM first: it is the port with the tightest deadline.
+            if (lat != 8'hFF) lat <= lat + 8'd1;
+            if (!lc_t[9]) lc_t <= lc_t + 10'd1;
+            case (rs)
+            2'd0: if (!busy) begin
+                be <= 2'b11; live <= 1'b0;
+                if (refresh_due) begin
+                    refresh <= 1'b1; refresh_due <= 1'b0; rtimer <= 10'd0; rs <= 2'd3; rset <= 3'd3;
+                end else if (pend != 4'd0) begin
+                    ch <= pend[0] ? 2'd0 : pend[1] ? 2'd1 : pend[2] ? 2'd2 : 2'd3;
+                    rs <= 2'd1;
+                end
+`ifndef DDR3_STRESS
+`ifdef LIVE_CHK
+                else if (lc_t[9]) begin
+                    addr <= baddr; is_rd <= 1'b1; live <= 1'b1; rd <= 1'b1; rs <= 2'd2; rset <= 3'd3; lc_t <= 10'd0;
+                end
+`endif
+`endif
+            end
+            2'd1: begin
+                addr <= ch_addr(ch); din <= ch_din(ch); is_rd <= !ch_we(ch);
+                be <= ch_we(ch) ? ch_be(ch) : 2'b11;
+                rd <= !ch_we(ch); wr <= ch_we(ch);
+                rs <= 2'd2; rset <= 3'd3;
+            end
+            2'd2: begin
+                if (rset != 3'd0) rset <= rset - 3'd1;
+                if (live) begin
+                    if (data_ready) begin
+                        rs <= 2'd3; rset <= 3'd2; lc <= (lc == 5'd31) ? 5'd4 : lc + 5'd1;
+`ifndef DDR3_STRESS
+                        if (dout != bpat && live_err != 8'hFF) live_err <= live_err + 8'd1;
+                        if (live_n != 16'hFFFF) live_n <= live_n + 16'd1;
+`endif
+                    end
+                end else if ((is_rd && data_ready) || (!is_rd && rset == 3'd0 && !busy)) begin
+                    ack[ch] <= req_b[ch]; rset <= 3'd2; rs <= 2'd3;
+                    lat_last <= lat; if (lat > lat_max) lat_max <= lat;
+                    case (ch)
+                        2'd0: begin rom_dout <= dout;    rom_ack_p <= req_b[0]; end
+                        2'd1: begin wram_dout_d <= dout; wram_ack_p <= req_b[1]; end
+                        2'd2: begin bsram_dout <= dout;  bsram_ack_p <= req_b[2]; end
+                        default: begin rv_dout <= dout;  rv_ack_p <= req_b[3]; end
+                    endcase
+                end
+            end
+            default: begin          // let busy and the new ack settle
+                rset <= rset - 3'd1;
+                if (rset == 3'd0) rs <= 2'd0;
+            end
             endcase
-            st <= S_WAIT;
+            if (rs == 2'd0 && pend == 4'd0) lat <= 8'd0;
         end
-        S_BW: begin  // self test: write pattern word bi[7:0] at test region (bank 7)
-            addr <= {3'd7, 15'd0, 8'd0} | {18'd0, bi[7:0]}; din <= bpat; be <= 2'b11; is_rd <= 1'b0; bphase <= 1'b1;
-            st <= S_ISSUE;
-        end
-        S_BR: begin
-            addr <= {3'd7, 15'd0, 8'd0} | {18'd0, bi[7:0]}; is_rd <= 1'b1; bphase <= 1'b1;
-            st <= S_ISSUE;
-        end
-        default: st <= S_WAIT;
+        default: bs <= B_RST;
         endcase
     end
 end
@@ -456,6 +584,10 @@ assign bsram_done = 1'b0;
 // ready: both memories initialised (init_done is static after calibration)
 reg [1:0] rdy_s = 2'd0;
 always @(posedge mclk) rdy_s <= {rdy_s[0], init_done};
+`ifdef DDR3_STRESS
+assign ready = sd_ready;            // keeps the Companion connected while the stress test runs; no game can run
+`else
 assign ready = sd_ready & rdy_s[1];
+`endif
 
 endmodule

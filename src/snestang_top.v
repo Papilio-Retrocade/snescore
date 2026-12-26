@@ -557,7 +557,7 @@ always @(posedge mclk, negedge iosys_resetn) begin
 end
 
 wire ddr_stall;
-wire bist_done; wire [7:0] bist_err; wire [15:0] bist_bad; wire [7:0] bist_cal; wire [7:0] bist_wstep; wire [15:0] bist_g0, bist_g1; wire [31:0] sweep_ok; wire [7:0] bist_off; wire [7:0] live_err; wire [1:0] mask_ok; wire [13:0] retry_cnt; wire [15:0] live_cnt;
+wire [127:0] ddr_rows; wire ddr_ok, ddr_done; wire [3:0] ddr_page;
 assign snes_enable = loaded && ~pause_snes_for_frame_sync && ~ddr_stall;
 
 wire sysclkf_ce, sysclkr_ce;
@@ -1032,7 +1032,7 @@ sdram_snes_ddr3 sdram(
     .DDR3_DQ(DDR3_DQ), .DDR3_DQS(DDR3_DQS), .DDR3_A(DDR3_A), .DDR3_BA(DDR3_BA),
     .DDR3_nWE(DDR3_nWE), .DDR3_nRAS(DDR3_nRAS), .DDR3_nCAS(DDR3_nCAS), .DDR3_CK(DDR3_CK),
     .DDR3_nRESET(DDR3_nRESET), .DDR3_CKE(DDR3_CKE), .DDR3_ODT(DDR3_ODT), .DDR3_DM(DDR3_DM),
-    .bist_done(bist_done), .bist_err(bist_err), .bist_bad(bist_bad), .bist_cal(bist_cal), .bist_wstep(bist_wstep), .bist_g0(bist_g0), .bist_g1(bist_g1), .sweep_ok(sweep_ok), .bist_off(bist_off), .live_err(live_err), .mask_ok(mask_ok), .retry_cnt(retry_cnt), .live_cnt(live_cnt),
+    .dbg_rows(ddr_rows), .dbg_ok(ddr_ok), .dbg_page(ddr_page), .dbg_done(ddr_done),
 `else
 sdram_snes sdram(
 `endif
@@ -1308,8 +1308,8 @@ always @(posedge mclk) begin
 end
 wire [5:0] dbg_bits  = {snes_resetn, loaded, dbg_header_seen, dbg_loading_seen, pll_snes_lock, sdram_ready};
 `ifdef DDR3_HYB
-// Row 2 (DDR3 hybrid): 0 stall now, 1 stall seen, 2 ROM write seen, 3 ROM read after load seen,
-// 4 stall stuck for 65536 mclk, 5 core got past the first 64 ROM reads
+// Row 2 (DDR3 hybrid): 0-2 stress test page, 3 DDR3 self test finished, 4 ROM read after load seen,
+// 5 DDR3 OK (self test passed, no live error since)
 reg dbg_stall_seen = 1'b0, dbg_rw_seen = 1'b0, dbg_rr_seen = 1'b0, dbg_stuck = 1'b0, dbg_many = 1'b0;
 reg [15:0] dbg_stallcnt = 16'd0;
 reg [6:0]  dbg_rrcnt = 7'd0;
@@ -1325,7 +1325,7 @@ always @(posedge mclk) begin
         if (!dbg_rrcnt[6]) dbg_rrcnt <= dbg_rrcnt + 7'd1; else dbg_many <= 1'b1;
     end
 end
-wire [5:0] dbg_bits2 = {dbg_many, dbg_stuck, dbg_rr_seen, dbg_rw_seen, dbg_stall_seen, ddr_stall};
+wire [5:0] dbg_bits2 = {ddr_ok | ddr_page[3], dbg_rr_seen, ddr_done, ddr_page[2:0]};
 `else
 wire [5:0] dbg_bits2 = {dbg_comp[5:4], dbg_byte_seen, dbg_done_seen, dbg_outen_seen, dbg_busy_seen};
 `endif
@@ -1335,44 +1335,40 @@ wire dbg_col_ok = overlay_x >= 8'd4 && (dbg_xo % 8'd24) < 8'd20 && dbg_idx < 3'd
 wire dbg_row1 = overlay_y >= 8'd4  && overlay_y < 8'd20 && dbg_col_ok;
 wire dbg_row2 = overlay_y >= 8'd24 && overlay_y < 8'd40 && dbg_col_ok;
 `ifdef DDR3_HYB
-// Row 3: first ROM read address after load (word address bits 15:0), row 4: the data it returned,
-// row 5: the most recent ROM read address
-reg [15:0] dbg_vec = 16'd0;   // first read data
-reg [15:0] dbg_wr  = 16'd0;   // first read address
-reg [15:0] dbg_wd  = 16'd0;   // last read address
-reg dbg_first = 1'b0, dbg_firstpend = 1'b0;
-always @(posedge mclk) begin
-    if (!loaded) begin dbg_first <= 1'b0; dbg_firstpend <= 1'b0; end
-    if (loaded && rom_req != rom_req_q && !rom_we) begin
-        dbg_wd <= rom_addr_sd[16:1];
-        if (!dbg_first) begin dbg_first <= 1'b1; dbg_firstpend <= 1'b1; dbg_wr <= rom_addr_sd[16:1]; end
-    end
-    if (dbg_firstpend && rom_req == rom_req_ack) begin dbg_firstpend <= 1'b0; dbg_vec <= rom_word; end
-end
+// Rows 3-10: 16 bits each from the DDR3 wrapper (see dbg_rows in sdram_snes_ddr3.v); row 10 is the most recent ROM
+// word address, except in the stress test
+reg [15:0] dbg_wd  = 16'd0;
+always @(posedge mclk) if (loaded && rom_req != rom_req_q && !rom_we) dbg_wd <= rom_addr_sd[16:1];
 wire [7:0] dbg_x3 = overlay_x - 8'd4;
+wire [7:0] dbg_y3 = overlay_y - 8'd44;
 wire [3:0] dbg_i3 = dbg_x3 / 8'd12;
-wire dbg_row3_only = overlay_y >= 8'd44 && overlay_y < 8'd60 && overlay_x >= 8'd4 && dbg_x3 < 8'd192 && (dbg_x3 % 8'd12) < 8'd10;
-wire dbg_row4 = overlay_y >= 8'd64 && overlay_y < 8'd80 && overlay_x >= 8'd4 && dbg_x3 < 8'd192 && (dbg_x3 % 8'd12) < 8'd10;
-wire dbg_row5 = overlay_y >= 8'd84 && overlay_y < 8'd100 && overlay_x >= 8'd4 && dbg_x3 < 8'd192 && (dbg_x3 % 8'd12) < 8'd10;
-wire dbg_row6 = overlay_y >= 8'd104 && overlay_y < 8'd120 && overlay_x >= 8'd4 && dbg_x3 < 8'd192 && (dbg_x3 % 8'd12) < 8'd10;
-wire dbg_row7 = overlay_y >= 8'd124 && overlay_y < 8'd140 && overlay_x >= 8'd4 && dbg_x3 < 8'd192 && (dbg_x3 % 8'd12) < 8'd10;
-wire [15:0] dbg_r6 = {bist_done, bist_err[6:0], bist_cal};
-wire [15:0] dbg_wstep16 = {bist_off, bist_wstep};
-wire dbg_row8 = overlay_y >= 8'd144 && overlay_y < 8'd160 && overlay_x >= 8'd4 && dbg_x3 < 8'd192 && (dbg_x3 % 8'd12) < 8'd10;
-wire dbg_row9 = overlay_y >= 8'd164 && overlay_y < 8'd180 && overlay_x >= 8'd4 && dbg_x3 < 8'd192 && (dbg_x3 % 8'd12) < 8'd10;
-wire dbg_row10 = overlay_y >= 8'd184 && overlay_y < 8'd200 && overlay_x >= 8'd4 && dbg_x3 < 8'd192 && (dbg_x3 % 8'd12) < 8'd10;
-wire dbg_row3 = dbg_row3_only | dbg_row4 | dbg_row5 | dbg_row6 | dbg_row7 | dbg_row8 | dbg_row9 | dbg_row10;
-wire [15:0] dbg_live16 = {live_err, live_cnt[15:8]};
-wire [15:0] dbg_r7 = {mask_ok, retry_cnt};
-wire dbg_val3 = dbg_row10 ? bist_g1[4'd15 - dbg_i3] : dbg_row9 ? bist_g0[4'd15 - dbg_i3] : dbg_row8 ? dbg_wstep16[4'd15 - dbg_i3] : dbg_row7 ? dbg_r7[4'd15 - dbg_i3] : dbg_row6 ? dbg_r6[4'd15 - dbg_i3] : dbg_row5 ? dbg_wd[4'd15 - dbg_i3] : dbg_row4 ? sweep_ok[5'd15 - dbg_i3] : dbg_live16[4'd15 - dbg_i3];
+wire [3:0] dbg_n3 = dbg_y3 / 8'd20;
+wire dbg_row3 = overlay_y >= 8'd44 && overlay_x >= 8'd4 && dbg_x3 < 8'd192 && (dbg_x3 % 8'd12) < 8'd10
+                && dbg_n3 < 4'd8 && (dbg_y3 % 8'd20) < 8'd16;
+`ifdef DDR3_STRESS
+wire [127:0] dbg_all = ddr_rows;
+`else
+wire [127:0] dbg_all = {ddr_rows[127:16], dbg_wd};
+`endif
+reg [6:0] dbg_sel = 7'd0;
+always @(posedge hclk) dbg_sel <= ~{dbg_n3[2:0], dbg_i3};
+wire dbg_val3 = dbg_all[dbg_sel];
 `else
 wire dbg_row3 = 1'b0;
 wire dbg_val3 = 1'b0;
 `endif
 wire dbg_in_box = dbg_row1 | dbg_row2 | dbg_row3;
-wire dbg_val = dbg_row3 ? dbg_val3 : dbg_row1 ? dbg_bits[dbg_idx] : dbg_bits2[dbg_idx];
-assign overlay       = overlay_c | dbg_in_box;
-assign overlay_color = dbg_in_box ? (dbg_val ? 15'h03E0 : 15'h7C00) : overlay_color_c;
+// Two pixel clocks of pipeline (half an overlay pixel) keep the position arithmetic out of the 74.25 MHz video path.
+reg dbg_in_p = 1'b0, dbg_r3_p = 1'b0, dbg_v12_p = 1'b0, dbg_in_q = 1'b0, dbg_v_q = 1'b0;
+always @(posedge hclk) begin
+    dbg_in_p  <= dbg_in_box;
+    dbg_r3_p  <= dbg_row3;
+    dbg_v12_p <= dbg_row1 ? dbg_bits[dbg_idx] : dbg_bits2[dbg_idx];
+    dbg_in_q  <= dbg_in_p;
+    dbg_v_q   <= dbg_r3_p ? dbg_val3 : dbg_v12_p;
+end
+assign overlay       = overlay_c | dbg_in_q;
+assign overlay_color = dbg_in_q ? (dbg_v_q ? 15'h03E0 : 15'h7C00) : overlay_color_c;
 `else
 assign overlay       = overlay_c;
 assign overlay_color = overlay_color_c;
