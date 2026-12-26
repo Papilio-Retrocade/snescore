@@ -9,6 +9,7 @@ Build: `gw_sh build.tcl retrocade_ddr3`.
 | DDR3 reset stress test, 8 variants, 3 builds | 0 of 5592 resets failed |
 | HelloWorld.sfc, Rings.sfc | picture right |
 | 4 MB FastROM game, 2 minutes with counters | 0 late ROM reads, longest wait 12 pclk (120 ns), loaded image matches the file |
+| Same game, stills every 2 s for 140 s, beside a fresh stock build | same scenes at the same times |
 
 Not tested yet: BSRAM saves on DDR3, sound by ear, gamepad play, long runs, a warm board, other boards, DSP-1 games.
 
