@@ -37,5 +37,8 @@
 
 `define WRAM_SD
 `define NO_STALL
-`define DDR3_DIAG
-`define DDR3_STRESS   // reset stress test instead of the game: see sdram_snes_ddr3.v
+// Test modes of sdram_snes_ddr3.v, they replace the game. ROM_SUM keeps the game and adds a loader checksum and a count of
+// late ROM reads to the overlay.
+// `define DDR3_DIAG
+// `define DDR3_STRESS   // reset stress test instead of the game: see sdram_snes_ddr3.v
+// `define ROM_SUM

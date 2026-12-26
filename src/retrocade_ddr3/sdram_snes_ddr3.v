@@ -97,6 +97,8 @@ module sdram_snes_ddr3
     output reg        rv_req_ack,
     input             rv_we,
 
+    input             rom_quiet,    // toggles (mclk) when no ROM request can come for at least 200 ns
+
     output            refreshing,
     output     [23:0] total_refresh,
 
@@ -106,7 +108,8 @@ module sdram_snes_ddr3
     output reg [127:0] dbg_rows,
     output             dbg_ok,       // DDR3 passed its self test at boot and no live check has failed since
     output       [3:0] dbg_page,     // stress test only: which page the rows show
-    output             dbg_done      // stress test finished
+    output             dbg_done,     // stress test finished
+    output             dbg_rom_ack   // toggles to rom_req when the ROM data is out (pclk domain)
 );
 
 // ---------------------------------------------------------------- SDRAM: ARAM and VRAM
@@ -205,10 +208,14 @@ wire [3:0] req_in = {rv_req, bsram_req, 1'b0, rom_req};
 wire [3:0] req_in = {rv_req, bsram_req, wram_req, rom_req};
 `endif
 always @(posedge pclk) begin req_a <= req_in; req_b <= req_a; end
+reg [2:0] quiet_s = 3'd0;
+always @(posedge pclk) quiet_s <= {quiet_s[1:0], rom_quiet};
+wire quiet = quiet_s[2] ^ quiet_s[1];
 reg [3:0] ack;                  // acknowledged toggles (pclk domain)
 
 // pclk-domain ack toggles; the data registers settle before these change
 reg rom_ack_p = 1'b0, wram_ack_p = 1'b0, bsram_ack_p = 1'b0, rv_ack_p = 1'b0;
+assign dbg_rom_ack = rom_ack_p;
 
 function [25:0] ch_addr(input [1:0] c);
     case (c)
@@ -353,17 +360,25 @@ always @(posedge pclk) begin
     dbg_rows[8'd127 - {(rsel - 3'd1), 4'd0} -: 16] <= rowv;
 end
 `else
+`ifdef ROM_SUM
+// Checksum of the ROM image as written by the loader: sum of (word ^ word address).
+reg [15:0] sum_w = 16'd0;
+`endif
 reg [15:0] live_n = 16'd0; reg [7:0] live_err = 8'd0;
 assign dbg_page = 4'd0;
 assign dbg_ok = dbg_rows[127];
 assign dbg_done = init_done;
 always @(posedge pclk) dbg_rows <= {
     init_done && live_err == 8'd0, mask_ok, stop_ph, 1'b0, attempts,
+`ifdef ROM_SUM
+    sum_w, 16'd0, rc_val, wstep, 16'd0,
+`else
     berr,
     bbad,
     rc_val,
     wstep,
     live_err, live_n[15:8],
+`endif
     lat_max, lat_last,
     16'd0 };                        // the top level shows the last ROM address here
 `endif
@@ -539,8 +554,9 @@ always @(posedge pclk) begin
                 be <= 2'b11; live <= 1'b0;
                 rom_gap <= 1'b0;
                 // The CPU needs FastROM data about 210 ns after the request, and a refresh takes 150 ns. So refresh right
-                // after a ROM read, when the next request is at least 130 ns away; wait at most until 7.7 us.
-                if (refresh_due && ((rom_gap && !pend[0]) || rtimer >= 10'd770)) begin
+                // after a ROM read, when the next request is at least 130 ns away, or in a CPU cycle that needs no ROM word
+                // (quiet). Only with the core in reset does neither happen; then refresh after 7.7 us anyway.
+                if (refresh_due && (((rom_gap || quiet) && !pend[0]) || rtimer >= 10'd770)) begin
                     refresh <= 1'b1; refresh_due <= 1'b0; rtimer <= 10'd0; rs <= 2'd3; rset <= 3'd3;
                 end else if (pend != 4'd0) begin
                     ch <= pend[0] ? 2'd0 : pend[1] ? 2'd1 : pend[2] ? 2'd2 : 2'd3;
@@ -572,7 +588,13 @@ always @(posedge pclk) begin
                     end
                 end else if ((is_rd && data_ready) || (!is_rd && rset == 3'd0 && !busy)) begin
                     ack[ch] <= req_b[ch]; rset <= 3'd2; rs <= 2'd3; rom_gap <= (ch == 2'd0);
-                    lat_last <= lat; if (lat > lat_max) lat_max <= lat;
+                    lat_last <= lat;
+                    if (ch == 2'd0 && !is_rd) lat_max <= 8'd0; else if (lat > lat_max) lat_max <= lat;
+`ifdef ROM_SUM
+                    if (ch == 2'd0 && !is_rd) begin
+                        sum_w <= ((addr[21:0] == 22'd0) ? 16'd0 : sum_w) + (din ^ addr[15:0]);
+                    end
+`endif
                     case (ch)
                         2'd0: begin rom_dout <= dout;    rom_ack_p <= req_b[0]; end
                         2'd1: begin wram_dout_d <= dout; wram_ack_p <= req_b[1]; end

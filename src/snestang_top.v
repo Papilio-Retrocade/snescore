@@ -553,11 +553,16 @@ always @(posedge mclk, negedge iosys_resetn) begin
     if (~iosys_resetn)
         snes_resetn <= 1'b0;
     else
+`ifdef DDR3_HYB
+        snes_resetn <= iosys_resetn & ~loading & loaded & !osd_reset;   // the loader FIFO empties after loading ends
+`else
         snes_resetn <= iosys_resetn & ~loading & !osd_reset;
+`endif
 end
 
 wire ddr_stall;
-wire [127:0] ddr_rows; wire ddr_ok, ddr_done; wire [3:0] ddr_page;
+reg rom_quiet = 1'b0;
+wire [127:0] ddr_rows; wire ddr_ok, ddr_done, ddr_rom_ack; wire [3:0] ddr_page;
 assign snes_enable = loaded && ~pause_snes_for_frame_sync && ~ddr_stall;
 
 wire sysclkf_ce, sysclkr_ce;
@@ -1032,7 +1037,7 @@ sdram_snes_ddr3 sdram(
     .DDR3_DQ(DDR3_DQ), .DDR3_DQS(DDR3_DQS), .DDR3_A(DDR3_A), .DDR3_BA(DDR3_BA),
     .DDR3_nWE(DDR3_nWE), .DDR3_nRAS(DDR3_nRAS), .DDR3_nCAS(DDR3_nCAS), .DDR3_CK(DDR3_CK),
     .DDR3_nRESET(DDR3_nRESET), .DDR3_CKE(DDR3_CKE), .DDR3_ODT(DDR3_ODT), .DDR3_DM(DDR3_DM),
-    .dbg_rows(ddr_rows), .dbg_ok(ddr_ok), .dbg_page(ddr_page), .dbg_done(ddr_done),
+    .dbg_rows(ddr_rows), .dbg_ok(ddr_ok), .dbg_page(ddr_page), .dbg_done(ddr_done), .dbg_rom_ack(ddr_rom_ack), .rom_quiet(rom_quiet),
 `else
 sdram_snes sdram(
 `endif
@@ -1091,6 +1096,14 @@ sdram_snes sdram(
 );
 
 `ifdef DDR3_HYB
+// The bus address changes after sysclkf_ce and holds for at least 6 mclk. If it asked for no new ROM word one mclk later,
+// the next request is at least 5 mclk away: room for a DDR3 refresh.
+reg [1:0] rom_cyc = 2'd3;
+always @(posedge mclk) begin
+    if (sysclkf_ce) rom_cyc <= 2'd0; else if (rom_cyc != 2'd3) rom_cyc <= rom_cyc + 2'd1;
+    if (rom_cyc == 2'd1 && rom_req == rom_req_ack) rom_quiet <= ~rom_quiet;
+end
+
 // DDR3 has no fixed schedule: freeze the whole SNES core while a ROM/WRAM/BSRAM read is not yet answered.
 // The condition is registered, so the core runs one extra mclk after a miss; the data is sampled later.
 reg ddr_stall_r;
@@ -1348,7 +1361,21 @@ wire dbg_row3 = overlay_y >= 8'd44 && overlay_x >= 8'd4 && dbg_x3 < 8'd192 && (d
 `ifdef DDR3_STRESS
 wire [127:0] dbg_all = ddr_rows;
 `else
+`ifdef ROM_SUM
+// At the edge where the CPU or DMA samples ROM data: how often the data was not there yet, and how often the address on the
+// bus was not even the one last requested.
+reg [7:0] late_n = 8'd0, wrong_n = 8'd0;
+always @(posedge mclk) begin
+    if (!loaded) begin late_n <= 8'd0; wrong_n <= 8'd0; end
+    else if (sysclkf_ce && rom_rd && snes_resetn) begin
+        if (rom_req != ddr_rom_ack && late_n != 8'hFF) late_n <= late_n + 8'd1;
+        if (ROM_ADDR[22:1] != rom_addr_sd[22:1] && wrong_n != 8'hFF) wrong_n <= wrong_n + 8'd1;
+    end
+end
+wire [127:0] dbg_all = {ddr_rows[127:16], late_n, wrong_n};
+`else
 wire [127:0] dbg_all = {ddr_rows[127:16], dbg_wd};
+`endif
 `endif
 reg [6:0] dbg_sel = 7'd0;
 always @(posedge hclk) dbg_sel <= ~{dbg_n3[2:0], dbg_i3};
