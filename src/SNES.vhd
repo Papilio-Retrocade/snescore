@@ -31,6 +31,7 @@ entity SNES is
 		ROMSEL_N		: out std_logic;
 
 		SYSCLKF_CE	: out std_logic;
+		CYCLE_WAIT	: in std_logic := '0';		-- ENABLE is low for this one MCLK to repeat the bus cycle
 		SYSCLKF_PRE	: out std_logic;		-- SYSCLKF_CE one MCLK ahead
 		SYSCLKR_CE	: out std_logic;
 		DOT_CLK_CE	: out std_logic;
@@ -254,6 +255,7 @@ begin
 		REFRESH		=> REFRESH,
 		JPIO67		=> JPIO67,
 
+		CYCLE_WAIT	=> CYCLE_WAIT,
 		SYSCLKF_PRE	=> SYSCLKF_PRE,
 		SYSCLKF_CE	=> INT_SYSCLKF_CE,
 		SYSCLKR_CE	=> INT_SYSCLKR_CE,

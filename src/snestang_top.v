@@ -589,6 +589,11 @@ assign snes_enable = loaded && ~pause_snes_for_frame_sync && ~ddr_stall;
 `endif
 
 wire sysclkf_ce, sysclkr_ce, sysclkf_pre;
+`ifdef DDR3_ONLY
+wire cycle_wait = ddr_stall;
+`else
+wire cycle_wait = 1'b0;
+`endif
 wire overlay;
 
 `ifdef CHIP_DSPn
@@ -610,7 +615,7 @@ main #(
     .USE_SS(1'b0)
 ) main (
     .MCLK(mclk), .ACLK(mclk), .RESET_N(snes_resetn), .ENABLE(snes_enable),
-    .SYSCLKF_CE(sysclkf_ce), .SYSCLKF_PRE(sysclkf_pre), .SYSCLKR_CE(sysclkr_ce), .REFRESH(refresh),
+    .SYSCLKF_CE(sysclkf_ce), .CYCLE_WAIT(cycle_wait), .SYSCLKF_PRE(sysclkf_pre), .SYSCLKR_CE(sysclkr_ce), .REFRESH(refresh),
 
     .ROM_TYPE(smc_rom_type), .ROM_MASK(smc_rom_mask), .RAM_MASK(smc_ram_mask), .RAM_SIZE(smc_ram_size),
 
@@ -1211,12 +1216,12 @@ wire w_bsram = bsram_rd && (BSRAM_ADDR != bsram_addr_sd || !bsram_word_valid || 
 reg ddr_wait = 1'b0;
 reg [15:0] wait_n = 16'd0;
 always @(posedge mclk) begin
-    ddr_wait <= snes_resetn && sysclkf_pre && (w_rom || w_wram || w_wrwr || w_bsram || vram_wr_open);
+    ddr_wait <= snes_resetn && sysclkf_pre && (w_rom || w_wram || w_wrwr || w_bsram || vram_wr_open || ddr_hold);
     if (!snes_resetn) wait_n <= 16'd0; else if (ddr_wait && !(&wait_n)) wait_n <= wait_n + 16'd1;
 end
-reg hold_m = 1'b0;
-always @(posedge mclk) hold_m <= ddr_hold;
-assign ddr_stall = ddr_wait | hold_m;
+// A pause at any other moment would lose writes: the write strobes start in the middle of a bus cycle, and only while ENABLE is high. So
+// ddr_hold (refreshes have piled up) repeats bus cycles too, and the memory gets its rest because a repeated cycle asks for nothing.
+assign ddr_stall = ddr_wait;
 `ifdef DDR3_WAITS
 // Waits by cause and all bus cycles in the last 0.78 s: rows 2 to 6 ROM, WRAM read, write not taken, save RAM, bus cycles / 256.
 reg [23:0] wt = 24'd0; reg [23:0] wc[0:4]; reg [15:0] wl[0:4]; integer wi;

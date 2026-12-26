@@ -35,6 +35,7 @@ module SCPU (
     // Sys clock: \___/   \___/
     //            F   R   F   R
     output SYSCLK,
+    input  CYCLE_WAIT,  // ENABLE is low for one clock only, to repeat the bus cycle: the clock generator goes on with the same counter
     output SYSCLKF_PRE, // SYSCLKF_CE one clock ahead
     output SYSCLKF_CE,  // Falling edge of SNES sys clock, for CPU operations.
     output SYSCLKR_CE,  // Rising edge of SNES sys clock, for memory accesses.
@@ -285,7 +286,7 @@ always @(posedge CLK) begin : cpu_clk_gen
         else if (~CPU_ACTIVEr && ~DMA_ACTIVE && P65_CLK_CNT >= CPU_LAST_CLOCK && ~REFRESHED)
             CPU_ACTIVEr <= 1'b1;
 
-        if (DMA_ACTIVEr || ~ENABLE) begin
+        if (DMA_ACTIVEr || (~ENABLE && ~CYCLE_WAIT)) begin
             if (DMA_CLK_CNT == DMA_MID_CLOCK)
                 INT_CLK <= 1;
             else if (DMA_CLK_CNT == DMA_LAST_CLOCK)
@@ -311,7 +312,7 @@ always @(posedge CLK) begin
     end else begin
         INT_CLKF_CE <= 0;
         INT_CLKR_CE <= 0;
-        if (DMA_ACTIVEr || ~ENABLE) begin
+        if (DMA_ACTIVEr || (~ENABLE && ~CYCLE_WAIT)) begin
             if (DMA_CLK_CNT == DMA_MID_CLOCK)
                 INT_CLKR_CE <= 1;
             else if (DMA_CLK_CNT == DMA_LAST_CLOCK)
@@ -331,7 +332,7 @@ assign P65_EN = ~DMA_ACTIVE & EN;
 assign SYSCLK = INT_CLK;
 assign SYSCLKF_CE = INT_CLKF_CE;
 // What INT_CLKF_CE will be after the next clock edge: lets a slow memory drop ENABLE for exactly the clock that would end the cycle.
-assign SYSCLKF_PRE = RST_N && ((DMA_ACTIVEr || ~ENABLE) ? (DMA_CLK_CNT != DMA_MID_CLOCK && DMA_CLK_CNT == DMA_LAST_CLOCK)
+assign SYSCLKF_PRE = RST_N && ((DMA_ACTIVEr || (~ENABLE && ~CYCLE_WAIT)) ? (DMA_CLK_CNT != DMA_MID_CLOCK && DMA_CLK_CNT == DMA_LAST_CLOCK)
                                                        : (CPU_ACTIVEr && P65_CLK_CNT != CPU_MID_CLOCK && P65_CLK_CNT >= CPU_LAST_CLOCK));
 assign SYSCLKR_CE = INT_CLKR_CE;
 
@@ -890,7 +891,7 @@ always @(posedge CLK) begin : P2
         HDMA_INIT_EXEC <= 1'b1;
         HDMA_RUN_EXEC <= 1'b0;
     end else begin
-        if (~P65_R_WN && IO_SEL && INT_CLKF_CE) begin
+        if (ENABLE && ~P65_R_WN && IO_SEL && INT_CLKF_CE) begin
             if (P65_A[15:8] == 8'h42) begin
                 case (P65_A[7:0])
                 8'h0B :

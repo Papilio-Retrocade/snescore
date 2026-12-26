@@ -12,6 +12,7 @@ module main (
 
 	output            SYSCLKR_CE,
 	output            SYSCLKF_CE,
+	input             CYCLE_WAIT,
 	output            SYSCLKF_PRE,
 	output            REFRESH,
 	output            DOT_CLK_CE,
@@ -240,6 +241,7 @@ SNES SNES
 	.RAMSEL_N(RAMSEL_N),
 	.ROMSEL_N(ROMSEL_N),
 
+	.CYCLE_WAIT(CYCLE_WAIT),
 	.SYSCLKF_PRE(SYSCLKF_PRE),
 	.SYSCLKF_CE(SYSCLKF_CE),
 	.SYSCLKR_CE(SYSCLKR_CE),
