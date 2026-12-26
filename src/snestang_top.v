@@ -327,6 +327,10 @@ CLKDIV #(.DIV_MODE(5)) div5 (
     .CALIB(1'b0)
 );
 
+`ifdef DDR3_ONLY
+// fclk (86.4 MHz) and mclk (21.6 MHz) come from the DDR3 wrapper; the carrier SDRAM gets no clock.
+assign fclk_p = 1'b0;
+`else
 gowin_pll_snes pll_snes (
     .clkin(sys_clk),
     .clkout(fclk),              // 86.4
@@ -334,6 +338,7 @@ gowin_pll_snes pll_snes (
     .clkoutd(mclk),             // 21.6
     .lock(pll_snes_lock)
 );
+`endif
 
 `else
 // Clocks for other Gowin boards
@@ -371,6 +376,8 @@ rst_sync resets (
 );
 
 wire DOT_CLK_CE;
+wire SMP_CE;
+wire VRAM_IDLE;
 
 wire [23:0] ROM_ADDR;
 wire        ROM_CE_N;
@@ -548,13 +555,18 @@ wire snes_enable;
 wire osd_reset;
 
 reg snes_resetn = 1'b0;
+`ifndef DDR3_ROMCHK
+wire chk_done = 1'b1;
+`else
+reg chk_done = 1'b0;             // the game waits until the cartridge has been read back twice
+`endif
 
 always @(posedge mclk, negedge iosys_resetn) begin
     if (~iosys_resetn)
         snes_resetn <= 1'b0;
     else
 `ifdef DDR3_HYB
-        snes_resetn <= iosys_resetn & ~loading & loaded & !osd_reset;   // the loader FIFO empties after loading ends
+        snes_resetn <= iosys_resetn & ~loading & loaded & chk_done & !osd_reset;   // the loader FIFO empties after loading ends
 `else
         snes_resetn <= iosys_resetn & ~loading & !osd_reset;
 `endif
@@ -621,7 +633,7 @@ main #(
 
     .AUDIO_L(audio_l), .AUDIO_R(audio_r), .AUDIO_READY(audio_ready),
 
-    .JOY1_P6(), .JOY2_P6(), .JOY2_P6_in(1'b0), .DOT_CLK_CE(DOT_CLK_CE), .EXT_RTC(65'd0),
+    .JOY1_P6(), .JOY2_P6(), .JOY2_P6_in(1'b0), .DOT_CLK_CE(DOT_CLK_CE), .SMP_CE(SMP_CE), .VRAM_IDLE(VRAM_IDLE), .EXT_RTC(65'd0),
     .GG_EN(1'b0), .GG_CODE(129'd0), .GG_RESET(1'b0), .GG_AVAILABLE(),
     .SPC_MODE(1'b0), .IO_ADDR(17'd0), .IO_DAT(16'd0), .IO_WR(1'b0),
 
@@ -664,6 +676,11 @@ reg  [15:0] rom_din;
 reg   [1:0] rom_ds;
 reg         rom_we;
 reg         rom_word_valid;
+`ifdef DDR3_ROMCHK
+reg         chk_wait = 1'b0;
+reg  [22:0] chk_n = 23'd0;        // {second pass, word}
+reg  [15:0] sum_w = 16'd0, sum_r[0:1];
+`endif
 reg         rom_gsu;
 reg         rom_done;
 reg         rom_done_r;
@@ -683,6 +700,15 @@ reg         wram_we;
 
 wire        wram_rd = ~WRAM_CE_N & ~WRAM_RD_N;
 wire        wram_wr = ~WRAM_CE_N & ~WRAM_WE_N;
+`ifdef DDR3_ONLY
+// DMA to $2180: the ROM data may not be there yet when the write strobe starts, so a write is taken one mclk into it
+// or later, when no ROM read is running.
+reg         wram_wr_q = 1'b0;
+always @(posedge mclk) wram_wr_q <= wram_wr;
+wire        wram_wr_go = wram_wr & wram_wr_q & (rom_req == rom_req_ack);
+`else
+wire        wram_wr_go = wram_wr;
+`endif
 
 reg         bsram_req;
 wire        bsram_req_ack;
@@ -820,7 +846,7 @@ always @(posedge mclk) begin
 `endif
 
         if (rom_req == rom_req_ack) begin
-            if (rom_rd && (ROM_ADDR[22:1] != rom_addr_sd[22:1] || !rom_word_valid)) begin
+            if (chk_done && rom_rd && (ROM_ADDR[22:1] != rom_addr_sd[22:1] || !rom_word_valid)) begin
                 rom_addr_sd <= ROM_ADDR[22:0];
                 rom_word_valid <= 1;
                 rom_done_r <= rom_done;
@@ -861,10 +887,27 @@ always @(posedge mclk) begin
 `endif
         end
 
+`ifdef DDR3_ROMCHK
+        // Rotating sums over the words written by the loader and over two read-backs of the whole cartridge
+        if (loading) begin
+            chk_done <= 1'b0; chk_wait <= 1'b0; chk_n <= 23'd0; if (~ld_loading_q) sum_w <= 16'd0; sum_r[0] <= 16'd0; sum_r[1] <= 16'd0;
+        end
+        if (rom_req == rom_req_ack && !loaded && !ld_empty && ld_wait == 2'd0) sum_w <= {sum_w[14:0], sum_w[15]} + ld_q;
+        if (loaded && !loading && !chk_done && rom_req == rom_req_ack) begin
+            if (chk_wait) begin
+                sum_r[chk_n[22]] <= {sum_r[chk_n[22]][14:0], sum_r[chk_n[22]][15]} + rom_word;
+                chk_wait <= 1'b0;
+                if (chk_n[21:0] + 22'd1 == ld_waddr) begin chk_n <= {1'b1, 22'd0}; if (chk_n[22]) begin chk_done <= 1'b1; rom_word_valid <= 0; end end
+                else chk_n <= chk_n + 23'd1;
+            end else begin
+                rom_addr_sd <= {chk_n[21:0], 1'b0}; rom_we <= 0; rom_ds <= 2'b11; rom_req <= ~rom_req; chk_wait <= 1'b1;
+            end
+        end
+`endif
         if (wram_req == wram_req_ack) begin
             if ((wram_rd && (WRAM_ADDR[16:1] != wram_addr_sd[16:1] || !wram_word_valid)) ||
-                (wram_wr && (WRAM_ADDR[16:0] != wram_addr_sd[16:0])) ||
-                (wram_wr && ~wram_wr_r)) begin
+                (wram_wr_go && (WRAM_ADDR[16:0] != wram_addr_sd[16:0])) ||
+                (wram_wr_go && ~wram_wr_r)) begin
                 wram_addr_sd <= WRAM_ADDR;
                 wram_word_valid <= ~wram_wr;
                 wram_wr_r <= wram_wr;
@@ -1000,6 +1043,7 @@ wire        rv_req_active = rv_req;
 wire [15:0] rv_dout = rv_sdram_dout;
 `endif
 
+`ifndef DDR3_ONLY
 reg vram1_req;
 reg vram2_req;
 
@@ -1030,7 +1074,44 @@ always @(posedge mclk) begin
         vram2_req <= ~vram2_req;
     end
 end
+`endif
 
+`ifdef DDR3_ONLY
+// Every memory is in the DDR3. The carrier SDRAM is parked: clock stopped, CKE low, not selected, data lines released.
+assign IO_sdram_dq = {SDRAM_DATA_WIDTH{1'bz}};
+assign O_sdram_addr = {SDRAM_ROW_WIDTH{1'b0}};
+assign O_sdram_ba = 2'b00;
+assign O_sdram_dqm = {(SDRAM_DATA_WIDTH/8){1'b1}};
+assign O_sdram_cke = 1'b0;
+assign {O_sdram_cs_n, O_sdram_ras_n, O_sdram_cas_n, O_sdram_wen_n} = 4'b1111;
+
+sdram_snes_ddr3only sdram(
+    .clk27(sys_clk), .pclk(fclk), .mclk(mclk), .pll_lock(pll_snes_lock), .resetn(sdram_resetn), .ready(sdram_ready),
+    .DDR3_DQ(DDR3_DQ), .DDR3_DQS(DDR3_DQS), .DDR3_A(DDR3_A), .DDR3_BA(DDR3_BA),
+    .DDR3_nWE(DDR3_nWE), .DDR3_nRAS(DDR3_nRAS), .DDR3_nCAS(DDR3_nCAS), .DDR3_CK(DDR3_CK),
+    .DDR3_nRESET(DDR3_nRESET), .DDR3_CKE(DDR3_CKE), .DDR3_ODT(DDR3_ODT), .DDR3_DM(DDR3_DM),
+    .dot_clk(dotclk), .sys_ce(sysclkf_ce), .smp_ce(SMP_CE),
+    .rom_addr(rom_addr_sd[22:1]), .rom_din(rom_din), .rom_dout(rom_word),
+    .rom_req(rom_req), .rom_req_ack(rom_req_ack), .rom_we(rom_we), .rom_ds(rom_ds),
+    .wram_addr(wram_addr_sd), .wram_din(wram_din), .wram_dout(wram_word),
+    .wram_req(wram_req), .wram_req_ack(wram_req_ack), .wram_we(wram_we),
+    .bsram_addr(bsram_addr_sd), .bsram_din({bsram_din, bsram_din}), .bsram_dout(bsram_word),
+    .bsram_req(bsram_req), .bsram_req_ack(bsram_req_ack), .bsram_we(bsram_we),
+    .bsram_ds({bsram_addr_sd[0], ~bsram_addr_sd[0]}),
+    .aram_addr(ARAM_ADDR), .aram_din(ARAM_D), .aram_dout(aram_word),
+    .aram_ce_n(ARAM_CE_N), .aram_oe_n(ARAM_OE_N), .aram_we_n(ARAM_WE_N),
+    .vram_oe_n(VRAM_OE_N), .vram_idle(VRAM_IDLE),
+    .vram1_addr(VRAM1_ADDR[14:0]), .vram1_din(VRAM1_D), .vram1_dout(VRAM1_Q), .vram1_we_n(VRAM1_WE_N),
+    .vram2_addr(VRAM2_ADDR[14:0]), .vram2_din(VRAM2_D), .vram2_dout(VRAM2_Q), .vram2_we_n(VRAM2_WE_N),
+    .stat_clr(~snes_resetn), .dbg_rows(ddr_rows), .dbg_done(ddr_done)
+);
+assign ddr_ok = ddr_done;
+assign aram_req_ack = 1'b0;                      // the ARAM request registers are not used
+assign ddr_page = 4'd0;
+assign ddr_rom_ack = rom_req_ack;
+always @* rom_done = rom_req_ack;               // the acks toggle once per finished request
+assign bsram_done = bsram_req_ack;
+`else
 `ifdef DDR3_HYB
 sdram_snes_ddr3 sdram(
     .clk27(sys_clk),
@@ -1094,8 +1175,11 @@ sdram_snes sdram(
     .rv_req(rv_req), .rv_req_ack(rv_sdram_req_ack), .rv_ds(rv_ds), .rv_we(rv_wstrb != 0)
 `endif
 );
+`endif
 
-`ifdef DDR3_HYB
+`ifdef DDR3_ONLY
+assign ddr_stall = 1'b0;
+`elsif DDR3_HYB
 // The bus address changes after sysclkf_ce and holds for at least 6 mclk. If it asked for no new ROM word one mclk later,
 // the next request is at least 5 mclk away: room for a DDR3 refresh.
 reg [1:0] rom_cyc = 2'd3;
@@ -1360,6 +1444,91 @@ wire dbg_row3 = overlay_y >= 8'd44 && overlay_x >= 8'd4 && dbg_x3 < 8'd192 && (d
                 && dbg_n3 < 4'd8 && (dbg_y3 % 8'd20) < 8'd16;
 `ifdef DDR3_STRESS
 wire [127:0] dbg_all = ddr_rows;
+`elsif DDR3_TRACE
+wire [127:0] dbg_all = ddr_rows;
+`elsif DDR3_ONLY
+// Late data, counted where it is used: at the end of a CPU or DMA bus cycle, at the end of an audio RAM slot, and when a DMA
+// write copies the byte it has read in the same cycle. The high bytes of rows 6 to 8, low bytes: longest wait in fclk cycles.
+reg [7:0] lt_cpu = 8'd0, lt_dma = 8'd0;
+reg vwr_q = 1'b0;
+wire vwr = ~VRAM1_WE_N | ~VRAM2_WE_N;
+wire rom_late  = rom_rd && !BSRAM_OE_N && (rom_req != rom_req_ack || ROM_ADDR[22:1] != rom_addr_sd[22:1]);
+wire wram_late = (wram_rd || wram_wr) && !WRAM_OE_N && (wram_req != wram_req_ack && !wram_we || WRAM_ADDR[16:1] != wram_addr_sd[16:1]);
+always @(posedge mclk) begin
+    vwr_q <= vwr;
+    if (!snes_resetn) begin lt_cpu <= 8'd0; lt_dma <= 8'd0; end
+    else begin
+        if (sysclkf_ce && (rom_late || wram_late) && !(&lt_cpu)) lt_cpu <= lt_cpu + 8'd1;
+        if (((vwr && vwr_q && !sysclkf_ce && (rom_late || wram_late)) || (wram_wr_go && !wram_wr_r && rom_late)) && !(&lt_dma)) lt_dma <= lt_dma + 8'd1;
+    end
+end
+`ifdef DDR3_SHADOW
+// Copies in block RAM, with a "written" bit, of the save RAM (2 KiB) and of every 16th byte of WRAM and ARAM. Every read is compared
+// at the edge where it is used. Row 2: first wrong address (bit 15: ARAM, else the upper bits of a WRAM address), or of the save RAM if
+// bit 14 is set; row 3: expected and read byte; row 4: wrong WRAM and ARAM reads; row 5: wrong and all save RAM reads; row 7: ROM
+// address of the CPU, row 6 high byte: its bank.
+reg [8:0] shw [0:8191] /* synthesis syn_ramstyle="block_ram" */;
+reg [8:0] sha [0:4095] /* synthesis syn_ramstyle="block_ram" */;
+reg [8:0] shb [0:2047] /* synthesis syn_ramstyle="block_ram" */;
+reg [8:0] shw_q, sha_q, shb_q;
+wire shw_in = WRAM_ADDR[3:0] == 4'd6, sha_in = ARAM_ADDR[3:0] == 4'd3;
+always @(posedge mclk) begin
+    if (sysclkf_ce && wram_wr && shw_in) shw[WRAM_ADDR[16:4]] <= {1'b1, WRAM_D};
+    shw_q <= shw[WRAM_ADDR[16:4]];
+end
+always @(posedge mclk) begin
+    if (SMP_CE && aram_wr && sha_in) sha[ARAM_ADDR[15:4]] <= {1'b1, ARAM_D};
+    sha_q <= sha[ARAM_ADDR[15:4]];
+end
+always @(posedge mclk) begin
+    if (sysclkf_ce && bsram_wr) shb[BSRAM_ADDR[10:0]] <= {1'b1, BSRAM_D};
+    shb_q <= shb[BSRAM_ADDR[10:0]];
+end
+reg [7:0] bad_w = 8'd0, bad_a = 8'd0, bad_b = 8'd0, all_b = 8'd0;
+reg [31:0] fst = 32'd0;
+reg [23:0] cpu_a = 24'd0;
+wire none = bad_w == 8'd0 && bad_a == 8'd0 && bad_b == 8'd0;
+always @(posedge mclk) begin
+    if (sysclkf_ce && rom_rd && !BSRAM_OE_N) cpu_a <= ROM_ADDR;
+    if (!snes_resetn) begin bad_w <= 8'd0; bad_a <= 8'd0; bad_b <= 8'd0; all_b <= 8'd0; end
+    else begin
+        if (sysclkf_ce && wram_rd && !WRAM_OE_N && shw_in && shw_q[8] && shw_q[7:0] != WRAM_Q) begin
+            if (none) fst <= {3'd0, WRAM_ADDR[16:4], shw_q[7:0], WRAM_Q};
+            if (!(&bad_w)) bad_w <= bad_w + 8'd1;
+        end
+        if (SMP_CE && aram_rd && sha_in && sha_q[8] && sha_q[7:0] != ARAM_Q) begin
+            if (none) fst <= {4'h8, ARAM_ADDR[15:4], sha_q[7:0], ARAM_Q};
+            if (!(&bad_a)) bad_a <= bad_a + 8'd1;
+        end
+        if (sysclkf_ce && bsram_rd && !BSRAM_OE_N) begin
+            if (!(&all_b)) all_b <= all_b + 8'd1;
+            if (shb_q[8] && shb_q[7:0] != BSRAM_Q) begin
+                if (none) fst <= {5'b01000, BSRAM_ADDR[10:0], shb_q[7:0], BSRAM_Q};
+                if (!(&bad_b)) bad_b <= bad_b + 8'd1;
+            end
+        end
+    end
+end
+`ifdef DDR3_LOOP
+// Instead: the 16 bytes of ROM around the last address the CPU read in the most recent second or so, i.e. the loop it is stuck in
+reg [127:0] code = 128'd0;
+reg [23:4] pg = 20'd0;
+always @(posedge mclk) if (sysclkf_ce && rom_rd && !BSRAM_OE_N) begin
+    pg <= ROM_ADDR[23:4];
+    if (pg != ROM_ADDR[23:4]) code <= 128'd0;
+    else code[{~ROM_ADDR[3:1], 4'd0} +: 16] <= {rom_word[7:0], rom_word[15:8]};
+end
+wire [127:0] dbg_all = code;
+`else
+wire [127:0] dbg_all = {ddr_rows[127:112], fst, bad_w, bad_a, bad_b, all_b, cpu_a[23:16], lt_cpu, cpu_a[15:0], ddr_rows[15:0]};
+`endif
+`else
+`ifdef DDR3_ROMCHK
+wire [127:0] dbg_all = {ddr_rows[127:112], sum_w, sum_r[0], sum_r[1], ddr_rows[63:48], lt_cpu, ddr_rows[39:32], lt_dma, ddr_rows[23:0]};
+`else
+wire [127:0] dbg_all = {ddr_rows[127:48], lt_cpu, ddr_rows[39:32], lt_dma, ddr_rows[23:0]};
+`endif
+`endif
 `else
 `ifdef ROM_SUM
 // At the edge where the CPU or DMA samples ROM data: how often the data was not there yet, and how often the address on the

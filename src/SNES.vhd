@@ -33,6 +33,7 @@ entity SNES is
 		SYSCLKF_CE	: out std_logic;
 		SYSCLKR_CE	: out std_logic;
 		DOT_CLK_CE	: out std_logic;
+		SMP_CE_O	: out std_logic;		-- start of an ARAM access slot
 
 		CPURD_CYC_N	: out std_logic;
 		PARD_CYC_N	: out std_logic;
@@ -58,6 +59,7 @@ entity SNES is
 		VRAM_WRA_N	: out std_logic;
 		VRAM_WRB_N	: out std_logic;
 		VRAM_RD_N	: out std_logic;
+		VRAM_IDLE	: out std_logic;
 
 		ARAM_ADDR	: out std_logic_vector(15 downto 0);
 		ARAM_D		: out std_logic_vector(7 downto 0);
@@ -214,6 +216,7 @@ architecture rtl of SNES is
 	end component;
 
 begin
+	SMP_CE_O <= SMP_CE;
 	GENIE_DI <= CPU_DI;
 
 	GG_AVAILABLE <= '0';
@@ -359,6 +362,7 @@ begin
 		VRAM_DAO		=> VRAM_DAO,
 		VRAM_DBO		=> VRAM_DBO,
 		VRAM_RD_N	=> VRAM_RD_N,
+		VRAM_IDLE	=> VRAM_IDLE,
 		VRAM_WRA_N	=> VRAM_WRA_N,
 		VRAM_WRB_N	=> VRAM_WRB_N,
 

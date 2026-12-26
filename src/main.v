@@ -14,6 +14,8 @@ module main (
 	output            SYSCLKF_CE,
 	output            REFRESH,
 	output            DOT_CLK_CE,
+	output            SMP_CE,
+	output            VRAM_IDLE,
 
 	output reg [23:0] ROM_ADDR,
 	output reg [15:0] ROM_D,
@@ -243,6 +245,7 @@ SNES SNES
 	.PARD_CYC_N(PARD_CYC_N),
 
 	.DOT_CLK_CE(DOT_CLK_CE),
+	.SMP_CE_O(SMP_CE),
 
 	.IRQ_N(IRQ_N),
 
@@ -261,6 +264,7 @@ SNES SNES
 	.VRAM_DAO(VRAM1_DO),
 	.VRAM_DBO(VRAM2_DO),
 	.VRAM_RD_N(VRAM_OE_N),
+	.VRAM_IDLE(VRAM_IDLE),
 	.VRAM_WRA_N(VRAM1_WE_N),
 	.VRAM_WRB_N(VRAM2_WE_N),
 

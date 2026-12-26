@@ -28,6 +28,7 @@ entity SPPU is
 		VRAM_WRA_N	: out std_logic;
 		VRAM_WRB_N	: out std_logic;
 		VRAM_RD_N	: out std_logic;
+		VRAM_IDLE	: out std_logic;		-- the VRAM address is the CPU's (VMADD), not a picture fetch
 		
 		EXTLATCH		: in std_logic;
 		
@@ -149,7 +150,7 @@ signal VRAM_ADDR_INC 	: std_logic;
 signal OAM_ADDR_REQ 		: std_logic;
 signal OAM_PRIO_REQ 		: std_logic;
 signal VRAMPRERD_REQ 	: std_logic;
-signal VRAMRD_CNT 		: unsigned(1 downto 0);
+signal VRAMRD_CNT 		: unsigned(2 downto 0);
 
 -- HV COUNTERS
 signal H_CNT 				: unsigned(8 downto 0);
@@ -446,7 +447,7 @@ begin
 	
 			
 			if VRAMPRERD_REQ = '1' then
-				if VRAMRD_CNT = 3 then
+				if VRAMRD_CNT = 7 then		-- a DDR3 refresh may delay this read; the next VRAM access is at least 8 clocks away
 					if FORCE_BLANK = '1' or IN_VBL = '1' then
 						VRAMDATA_Prefetch <= VRAM_DBI & VRAM_DAI;
 					else
@@ -554,10 +555,10 @@ begin
 						end case;
 					when x"16" =>						--VMADDL
 						VMADD(7 downto 0) <= DI;
-						VRAMPRERD_REQ <= '1';
+						VRAMPRERD_REQ <= '1'; VRAMRD_CNT <= (others => '0');
 					when x"17" =>						--VMADDH
 						VMADD(15 downto 8) <= DI;
-						VRAMPRERD_REQ <= '1';
+						VRAMPRERD_REQ <= '1'; VRAMRD_CNT <= (others => '0');
 					when x"18" =>						--VMDIL
 						if VMAIN_ADDRINC = '0' then
 							VMADD <= std_logic_vector(unsigned(VMADD) + VMADD_INC);
@@ -796,6 +797,7 @@ VRAM_ADDRB <= BG_VRAM_ADDRB when BG_FETCH = '1' and BG_FORCE_BLANK = '0'else
 VRAM_DAO <= DI;
 VRAM_DBO <= DI;
 
+VRAM_IDLE <= '0' when (BG_FETCH = '1' and BG_FORCE_BLANK = '0') or (OBJ_FETCH = '1' and FORCE_BLANK = '0') else '1';
 VRAM_RD_N <= '0' when ENABLE = '0' else 
              '0' when BG_FORCE_BLANK = '0' and IN_VBL = '0' else
 			    '0' when PA /= x"18" and PA /= x"19" else
