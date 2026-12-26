@@ -85,7 +85,6 @@ module ddr3_controller
     // taken over on rc_load. Pulse rc_load only while idle and give it 16 pclk.
     input      [15:0] rc_val,
     input             rc_load,
-    input             rd_late,      // 1: send the READ command one tCK later
     input             stop_en,      // 1: stop fclk while the SERDES reset is released (0 = old behaviour, diagnostic only)
     input       [1:0] stop_ph,      // which of the four fclk edges in a pclk the clock restarts on
     input             adj_hold,     // 1: stop the DQS clocks while calibration changes WSTEP or RCLKSEL
@@ -142,14 +141,21 @@ assign rst_lock_n = phy_run;
 assign phy_up = phy_run;
 
 reg [3:0] stop_sr = 4'd0;
-reg stop_m = 1'b0;                      // selected phase, registered so both gates see it on the same edge
+// The selected phase goes through its own four registers on the way to each gate. Both gates must stop and restart on the
+// same fclk edge: one edge apart, the address bits on banks 6/7 are a clock off (A7 turns on write leveling) and nothing
+// works. See the multicycle constraints in snestang.sdc.
+reg stop_m = 1'b0;
+reg [2:0] stop_mb = 3'd0 /* synthesis syn_preserve=1 */;
+reg [2:0] stop_ml = 3'd0 /* synthesis syn_preserve=1 */;
 reg stop_b = 1'b0 /* synthesis syn_preserve=1 */;
 reg stop_l = 1'b0 /* synthesis syn_preserve=1 */;
 always @(posedge fclk) begin
     stop_sr <= {stop_sr[2:0], stop_p};
     stop_m  <= stop_sr[stop_ph];
-    stop_b  <= stop_m;
-    stop_l  <= stop_m;
+    stop_mb <= {stop_mb[1:0], stop_m};
+    stop_ml <= {stop_ml[1:0], stop_m};
+    stop_b  <= stop_mb[2];
+    stop_l  <= stop_ml[2];
 end
 wire fclk_b, fclk_l;
 DHCEN u_gate_b (.CLKIN(fclk), .CE(stop_b), .CLKOUT(fclk_b));    // banks 4/5: DQ, DQS, DM, commands, BA, rest of A
@@ -176,8 +182,11 @@ reg [7:0] cnt_write = 0;
 
 // Output signals
 reg nRAS[3:0], nCAS[3:0], nWE[3:0];
-reg [ROW_WIDTH-1:0] A[3:0];
-reg [2:0] BA[3:0];
+// Address and bank stay the same for a whole pclk (4 CK) and commands go out in slot 1 (READ and WRITE in slot 3, with the
+// address kept for one more pclk). The address pins sit on two HCLK trees, so this leaves a full CK of room for skew
+// between them.
+reg [ROW_WIDTH-1:0] A;
+reg [2:0] BA;
 assign DDR3_nCS = 1'b0;
 
 assign dout128 = {dq_in[0], dq_in[1], dq_in[2], dq_in[3], dq_in[4], dq_in[5], dq_in[6], dq_in[7]};
@@ -277,8 +286,6 @@ always @(posedge pclk) begin
     // defaults
     {nRAS[0], nCAS[0], nWE[0]} <= CMD_NOP; {nRAS[1], nCAS[1], nWE[1]} <= CMD_NOP;
     {nRAS[2], nCAS[2], nWE[2]} <= CMD_NOP; {nRAS[3], nCAS[3], nWE[3]} <= CMD_NOP;
-    A[0] <= 1'b0; A[1] <= 1'b0; A[2] <= 1'b0; A[3] <= 1'b0;
-    BA[0] <= 3'b0; BA[1] <= 3'b0; BA[2] <= 3'b0; BA[3] <= 3'b0;
     dm_out = 8'b1111_1111;
     dqs_oen[0:3] <= 4'b1111;
     dq_oen[0:3] <= 4'b1111;
@@ -321,24 +328,24 @@ always @(posedge pclk) begin
         //  cmd                    |  MR0  |       |  MR1  |       |  MR2  |       |  MR3  |       | ZQCL  |       | _Next_|
         //                         '---- MRD=4 ----'----  MRD=4 ---'----  MRD=4 ---'-----MOD=12----'--tZQCL+tDLLK--'
         {CONFIG, FIVEB'(0)} : begin
-            {nRAS[0], nCAS[0], nWE[0]} <= CMD_SetModeReg;
-            {BA[0], A[0][12:0]} <= MR2;
+            {nRAS[1], nCAS[1], nWE[1]} <= CMD_SetModeReg;
+            {BA, A[12:0]} <= MR2;
         end
         {CONFIG, FIVEB'(MRD/4)} : begin
-            {nRAS[0], nCAS[0], nWE[0]} <= CMD_SetModeReg;
-            {BA[0], A[0][12:0]} <= MR3;
+            {nRAS[1], nCAS[1], nWE[1]} <= CMD_SetModeReg;
+            {BA, A[12:0]} <= MR3;
         end
         {CONFIG, FIVEB'(MRD/2)} : begin
-            {nRAS[0], nCAS[0], nWE[0]} <= CMD_SetModeReg;
-            {BA[0], A[0][12:0]} <= MR1;
+            {nRAS[1], nCAS[1], nWE[1]} <= CMD_SetModeReg;
+            {BA, A[12:0]} <= MR1;
         end
         {CONFIG, FIVEB'(MRD*3/4)} : begin
-            {nRAS[0], nCAS[0], nWE[0]} <= CMD_SetModeReg;
-            {BA[0], A[0][12:0]} <= MR0;
+            {nRAS[1], nCAS[1], nWE[1]} <= CMD_SetModeReg;
+            {BA, A[12:0]} <= MR0;
         end
         {CONFIG, FIVEB'(MRD*3/4+MOD/4+1)} : begin
-            {nRAS[0], nCAS[0], nWE[0]} <= CMD_ZQCL;
-            A[0][10] <= 1'b1;         // long ZQ calibration
+            {nRAS[1], nCAS[1], nWE[1]} <= CMD_ZQCL;
+            A[10] <= 1'b1;            // long ZQ calibration
 `ifdef SIM
             tick_counter <= 16'd2;      // 1024 nCK (256 clk), set to 2 for simulation
 `else
@@ -356,9 +363,9 @@ always @(posedge pclk) begin
         // read/write/refresh
         {IDLE, 5'bxxxxx}: if (rd | wr) begin
             // bank activate
-            {nRAS[0], nCAS[0], nWE[0]} <= CMD_BankActivate;
-            BA[0] <= addr[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];    // bank id
-            A[0] <= addr[ROW_WIDTH+COL_WIDTH-1:COL_WIDTH];      // 12-bit row address
+            {nRAS[1], nCAS[1], nWE[1]} <= CMD_BankActivate;
+            BA <= addr[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];    // bank id
+            A <= addr[ROW_WIDTH+COL_WIDTH-1:COL_WIDTH];      // 12-bit row address
             state <= rd ? READ : WRITE;
             if (rd) cnt_read <= cnt_read == 8'hff ? 8'hff : cnt_read + 1;
             if (wr) cnt_write <= cnt_write == 8'hff ? 8'hff : cnt_write + 1;
@@ -368,7 +375,7 @@ always @(posedge pclk) begin
         end else if (refresh) begin
             // auto-refresh
             // no need for precharge-all b/c all our r/w are done with auto-precharge.
-            {nRAS[0], nCAS[0], nWE[0]} <= CMD_AutoRefresh;
+            {nRAS[1], nCAS[1], nWE[1]} <= CMD_AutoRefresh;
             state <= REFRESH;
             cycle <= 4'd1;
             busy <= 1'b1;
@@ -387,17 +394,11 @@ always @(posedge pclk) begin
 // data_ready ___________________________________________________________________________________________/                               \______
 // busy  ________________________________/                                                                                               \______
         {READ, FIVEB'(RCD/4)}: begin              // 1       
-            if (rd_late) begin
-                {nRAS[RCD%4+1], nCAS[RCD%4+1], nWE[RCD%4+1]} <= CMD_Read;
-                BA[RCD%4+1] <= addr[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];
-                A[RCD%4+1][12] <= 1'b1; A[RCD%4+1][10] <= 1'b1; A[RCD%4+1][9:0] <= addr[COL_WIDTH-1:0];
-            end else begin
-                {nRAS[RCD%4], nCAS[RCD%4], nWE[RCD%4]} <= CMD_Read;     // 101
-                BA[RCD%4] <= addr[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];    // bank id
-                A[RCD%4][12] <= 1'b1;                   // BL8 burst length
-                A[RCD%4][10] <= 1'b1;                   // set auto precharge
-                A[RCD%4][9:0] <= addr[COL_WIDTH-1:0];   // column address
-            end
+            {nRAS[3], nCAS[3], nWE[3]} <= CMD_Read;
+            BA <= addr[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];    // bank id
+            A[12] <= 1'b1;                          // BL8 burst length
+            A[10] <= 1'b1;                          // set auto precharge
+            A[9:0] <= addr[COL_WIDTH-1:0];          // column address
 
             dqs_hold <= 1'b1;                   // make hold pulse one cycle longer as we are having setup violation here...
         end
@@ -422,11 +423,11 @@ always @(posedge pclk) begin
 // busy __________________________________/                                                                                                                           \_______ (negedge at 24)
 
         {WRITE, FIVEB'(RCD/4)}: begin             
-            {nRAS[RCD%4], nCAS[RCD%4], nWE[RCD%4]} <= CMD_Write;    // 100
-            BA[RCD%4] <= addr[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];    // bank id
-            A[RCD%4][10] <= 1'b1;                           // set auto precharge
-            A[RCD%4][9:0] <= addr[COL_WIDTH-1:0];           // column address
-            A[RCD%4][12] <= 1'b0;                           // BC4 burst length
+            {nRAS[3], nCAS[3], nWE[3]} <= CMD_Write;    // 100
+            BA <= addr[ROW_WIDTH+COL_WIDTH+BANK_WIDTH-1 : ROW_WIDTH+COL_WIDTH];    // bank id
+            A[10] <= 1'b1;                           // set auto precharge
+            A[9:0] <= addr[COL_WIDTH-1:0];           // column address
+            A[12] <= 1'b0;                           // BC4 burst length
         end
 `ifdef DDR3_800
         {WRITE, FIVEB'((RCD+CWL)/4)}: begin
@@ -510,9 +511,9 @@ always @(posedge pclk) begin
         {WRITE_LEVELING, FIVEB'(0)}: begin
             $display("Entering WRITE LEVELING");
             // enter write leveling mode
-            {nRAS[0], nCAS[0], nWE[0]} <= CMD_SetModeReg;
+            {nRAS[1], nCAS[1], nWE[1]} <= CMD_SetModeReg;
             // MR1[9,6,2]=001, RTT_NOM=60ohm, as dynamic ODT is not available in write leveling
-            {BA[0], A[0][12:0]} <= MR1 | 8'b1000_0100;      // MR1[7] is write-leveling                    
+            {BA, A[12:0]} <= MR1 | 8'b1000_0100;      // MR1[7] is write-leveling                    
             wlevel_cnt <= 0;
 `ifdef SIM
     `ifdef DDR3_800
@@ -549,16 +550,16 @@ always @(posedge pclk) begin
                     $display("Write leveling process finished.");
                     wlevel_done <= 1'b1;
                     // Exit write leveling mode
-                    {nRAS[0], nCAS[0], nWE[0]} <= CMD_SetModeReg;
-                    {BA[0], A[0][12:0]} <= MR1;      // A[7] is write-leveling
+                    {nRAS[1], nCAS[1], nWE[1]} <= CMD_SetModeReg;
+                    {BA, A[12:0]} <= MR1;      // A[7] is write-leveling
                 end else
                     cycle <= FIVEB'(WLMRD/4-1);
             end     
         end
         {WRITE_LEVELING, FIVEB'((WLMRD+MRD)/4+6)}: begin
             // Turn on dynamic ODT
-            {nRAS[0], nCAS[0], nWE[0]} <= CMD_SetModeReg;
-            {BA[0], A[0][12:0]} <= MR2_RTT_WR;
+            {nRAS[1], nCAS[1], nWE[1]} <= CMD_SetModeReg;
+            {BA, A[12:0]} <= MR2_RTT_WR;
         end
         {WRITE_LEVELING, FIVEB'((WLMRD+MRD+MOD)/4+6)}: begin
             state <= IDLE;                      // the wrapper does the read training
@@ -726,14 +727,14 @@ generate
     for (genvar i3 = 0; i3 < ROW_WIDTH; i3++) begin: gen_a
         if (A_LEFT[i3]) begin : g_left
         OSER8 oser_a(
-            .D0(A[0][i3]), .D1(A[0][i3]), .D2(A[1][i3]), .D3(A[1][i3]), 
-            .D4(A[2][i3]), .D5(A[2][i3]), .D6(A[3][i3]), .D7(A[3][i3]), 
+            .D0(A[i3]), .D1(A[i3]), .D2(A[i3]), .D3(A[i3]), 
+            .D4(A[i3]), .D5(A[i3]), .D6(A[i3]), .D7(A[i3]), 
             .FCLK(fclk_l), .PCLK(pclk), .RESET(serdes_rst), .Q0(DDR3_A[i3])
         );
         end else begin : g_bot
         OSER8 oser_a(
-            .D0(A[0][i3]), .D1(A[0][i3]), .D2(A[1][i3]), .D3(A[1][i3]), 
-            .D4(A[2][i3]), .D5(A[2][i3]), .D6(A[3][i3]), .D7(A[3][i3]), 
+            .D0(A[i3]), .D1(A[i3]), .D2(A[i3]), .D3(A[i3]), 
+            .D4(A[i3]), .D5(A[i3]), .D6(A[i3]), .D7(A[i3]), 
             .FCLK(fclk_b), .PCLK(pclk), .RESET(serdes_rst), .Q0(DDR3_A[i3])
         );
         end
@@ -744,8 +745,8 @@ endgenerate
 generate
     for (genvar i4 = 0; i4 < 3; i4++) begin: gen_ba
         OSER8 oser_ba(
-            .D0(BA[0][i4]), .D1(BA[0][i4]), .D2(BA[1][i4]), .D3(BA[1][i4]), 
-            .D4(BA[2][i4]), .D5(BA[2][i4]), .D6(BA[3][i4]), .D7(BA[3][i4]), 
+            .D0(BA[i4]), .D1(BA[i4]), .D2(BA[i4]), .D3(BA[i4]), 
+            .D4(BA[i4]), .D5(BA[i4]), .D6(BA[i4]), .D7(BA[i4]), 
             .FCLK(fclk_b), .PCLK(pclk), .RESET(serdes_rst), .Q0(DDR3_BA[i4])
         );
     end

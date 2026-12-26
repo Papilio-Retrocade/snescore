@@ -167,7 +167,6 @@ wire data_ready, busy, wl_done;
 wire [15:0] wstep;
 wire [7:0] dll_step;
 reg [15:0] rc_val = 16'd0;           // {lane 1 slot, pos, sel, lane 0 slot, pos, sel}
-reg rd_late = 1'b1;
 reg rc_load = 1'b0;
 reg adj_hold = 1'b1;
 reg dll_hold = 1'b0;
@@ -180,7 +179,7 @@ reg stop_en = 1'b1;
 reg [1:0] stop_ph = 2'd0;
 reg [7:0] dll_off = 8'd0;
 reg ck_inv = 1'b0;
-reg wr_early = 1'b1;           // needed on the board: without it every write lands one tCK (two words) late
+reg wr_early = 1'b0;
 wire phy_up;
 
 ddr3_controller #(.ROW_WIDTH(13), .COL_WIDTH(10)) u_ddr3 (
@@ -188,7 +187,7 @@ ddr3_controller #(.ROW_WIDTH(13), .COL_WIDTH(10)) u_ddr3 (
     .addr(addr), .rd(rd), .wr(wr), .refresh(refresh),
     .din(din), .be(be), .dout128(dout128), .dout(dout), .data_ready(data_ready), .busy(busy),
     .write_level_done(wl_done), .wstep(wstep),
-    .rc_val(rc_val), .rc_load(rc_load), .rd_late(rd_late), .adj_hold(adj_hold), .dll_hold(dll_hold),
+    .rc_val(rc_val), .rc_load(rc_load), .adj_hold(adj_hold), .dll_hold(dll_hold),
     .stop_en(stop_en), .stop_ph(stop_ph), .ck_inv(ck_inv), .wr_early(wr_early), .phy_up(phy_up), .dll_off(dll_off), .dll_step(dll_step),
     .debug(ddr_debug),
     .DDR3_nRESET(DDR3_nRESET), .DDR3_DQ(DDR3_DQ), .DDR3_DQS(DDR3_DQS), .DDR3_A(a13),
@@ -293,8 +292,11 @@ wire [4:0] mid0 = end0 - best0[5:1];
 wire [4:0] mid1 = end1 - best1[5:1];
 wire [5:0] nrun0 = (run0 != 6'd0 && ts0 == ls0) ? run0 + 6'd1 : 6'd1;
 wire [5:0] nrun1 = (run1 != 6'd0 && ts1 == ls1) ? run1 + 6'd1 : 6'd1;
-function [2:0] first1(input [7:0] v);
-    first1 = v[0] ? 3'd0 : v[1] ? 3'd1 : v[2] ? 3'd2 : v[3] ? 3'd3 : v[4] ? 3'd4 : v[5] ? 3'd5 : v[6] ? 3'd6 : 3'd7;
+// The first word shows up in two or three even slots in a row (2 and 4 on the board). The first of them is next to
+// garbage, so take the second one if there is one.
+function [2:0] pick(input [7:0] v);
+    pick = (v[0] && v[2]) ? 3'd2 : (v[2] && v[4]) ? 3'd4 : (v[4] && v[6]) ? 3'd6 :
+           v[0] ? 3'd0 : v[1] ? 3'd1 : v[2] ? 3'd2 : v[3] ? 3'd3 : v[4] ? 3'd4 : v[5] ? 3'd5 : v[6] ? 3'd6 : 3'd7;
 endfunction
 integer ti;
 wire test_ok = !bto && berr == 16'd0 && mask_ok == 2'b11;
@@ -303,7 +305,7 @@ reg [7:0] lat = 8'd0, lat_max = 8'd0, lat_last = 8'd0;   // pclk from request se
 
 `ifdef DDR3_DIAG
 // Read training dump, 16 pages of 8 rows: {lane 1 slots that are right, lane 0 slots} at each gate position, 4 pages
-// for each variant (bit 0: READ one tCK late, bit 1: write data one tCK early). The last four positions are replaced by
+// for each restart phase. The last four positions are replaced by
 // {mask_ok, write leveling done, lane 1 and 0 best run / 4}, rc_val, error count, bad bits.
 reg [1:0] dcfg = 2'd0; reg ddone = 1'b0;
 reg [15:0] dm[0:127];
@@ -325,8 +327,9 @@ always @(posedge pclk) begin
 end
 `elsif DDR3_STRESS
 // Reset stress test: 250 DDR3 resets for each of 8 start-up variants, all in one bitstream, so placement is identical.
-//   bit 0: DQS clocks not held while write leveling and read training change a delay, bit 1: restart phase 0 or 2,
-//   bit 2: fclk keeps running while the SERDES reset is released
+//   bits 1:0: restart phase, bit 2: DLL step frozen after start-up
+// Build 31 compared the start sequence itself: 0 of 500 resets failed with fclk stopped while the SERDES reset is
+// released and the DQS clocks held while a delay changes; 250 of 250 failed in every variant without either of them.
 localparam [7:0] LOOPS = 8'd250;
 reg [2:0] cfg = 3'd0; reg [7:0] loop_n = 8'd0; reg stress_done = 1'b0;
 reg [7:0] s_fail[0:7]; reg [7:0] s_to[0:7]; reg [15:0] s_bad[0:7]; reg [15:0] s_cal[0:7]; reg [15:0] s_w0[0:7]; reg [15:0] s_w1[0:7]; reg [15:0] s_ok0[0:7];
@@ -373,6 +376,7 @@ reg [1:0] ch = 2'd0;
 reg is_rd = 1'b0, live = 1'b0;
 reg [1:0] rs = 2'd0;                // 0 idle, 1 issue, 2 wait, 3 settle
 reg [9:0] lc_t = 10'd0;
+reg rom_gap = 1'b0;                 // a ROM access has just finished
 wire [3:0] pend = req_b ^ ack;
 reg [2:0] rset = 3'd0;
 
@@ -385,14 +389,15 @@ always @(posedge pclk) begin
         rtimer <= 10'd0; refresh_due <= 1'b0;
     end else begin
         bt <= bt + 21'd1;
-        if (rtimer == 10'd700) refresh_due <= 1'b1; else rtimer <= rtimer + 10'd1;
+        if (rtimer == 10'd500) refresh_due <= 1'b1;
+        if (rtimer != 10'd1023) rtimer <= rtimer + 10'd1;
         case (bs)
         B_RST: begin
             ctl_resetn <= 1'b0;
 `ifdef DDR3_DIAG
-            stop_ph <= 2'd0; wr_early <= dcfg[1]; rd_late <= dcfg[0];
+            stop_ph <= dcfg;
 `elsif DDR3_STRESS
-            stop_en <= ~cfg[2]; stop_ph <= {cfg[1], 1'b0}; adj_hold <= ~cfg[0];
+            stop_ph <= cfg[1:0]; dll_hold <= cfg[2];
 `endif
             bn <= 10'd0; berr <= 16'd0; bbad <= 16'd0; bto <= 1'b0; mask_ok <= 2'd0; bmask <= 1'b0; mt <= 3'd0;
             be <= 2'b11;
@@ -434,7 +439,7 @@ always @(posedge pclk) begin
         B_TC: begin
             tcst <= tcst + 2'd1;
             case (tcst)
-            2'd0: begin tv0 <= |tok0; tv1 <= |tok1; ts0 <= first1(tok0); ts1 <= first1(tok1); end
+            2'd0: begin tv0 <= |tok0; tv1 <= |tok1; ts0 <= pick(tok0); ts1 <= pick(tok1); end
             2'd1: begin
                 run0 <= tv0 ? nrun0 : 6'd0; run1 <= tv1 ? nrun1 : 6'd0;
                 if (tv0) begin ls0 <= ts0; if (nrun0 > best0) begin best0 <= nrun0; end0 <= tk[4:0]; bs0 <= ts0; end end
@@ -532,7 +537,10 @@ always @(posedge pclk) begin
             case (rs)
             2'd0: if (!busy) begin
                 be <= 2'b11; live <= 1'b0;
-                if (refresh_due) begin
+                rom_gap <= 1'b0;
+                // The CPU needs FastROM data about 210 ns after the request, and a refresh takes 150 ns. So refresh right
+                // after a ROM read, when the next request is at least 130 ns away; wait at most until 7.7 us.
+                if (refresh_due && ((rom_gap && !pend[0]) || rtimer >= 10'd770)) begin
                     refresh <= 1'b1; refresh_due <= 1'b0; rtimer <= 10'd0; rs <= 2'd3; rset <= 3'd3;
                 end else if (pend != 4'd0) begin
                     ch <= pend[0] ? 2'd0 : pend[1] ? 2'd1 : pend[2] ? 2'd2 : 2'd3;
@@ -563,7 +571,7 @@ always @(posedge pclk) begin
 `endif
                     end
                 end else if ((is_rd && data_ready) || (!is_rd && rset == 3'd0 && !busy)) begin
-                    ack[ch] <= req_b[ch]; rset <= 3'd2; rs <= 2'd3;
+                    ack[ch] <= req_b[ch]; rset <= 3'd2; rs <= 2'd3; rom_gap <= (ch == 2'd0);
                     lat_last <= lat; if (lat > lat_max) lat_max <= lat;
                     case (ch)
                         2'd0: begin rom_dout <= dout;    rom_ack_p <= req_b[0]; end

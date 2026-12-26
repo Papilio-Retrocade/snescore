@@ -43,3 +43,11 @@ set_false_path -from [get_nets {smc_*}]
 set_false_path -to [get_regs {*packet_picker*audio_clock_regeneration_packet*clk_audio_counter_wrap_synchronizer_chain*}]
 set_false_path -from [get_regs {*packet_picker*audio_sample_word_transfer*}] -to [get_regs {*packet_picker*audio_sample_word_buffer*}]
 
+// DDR3 clock gates (DHCEN) sit on HCLK, about 2.3 ns ahead of the fclk4 registers that drive them, so CE belongs to the
+// second falling edge after launch. The hold check stays on the first one: CE must land between the two, for both gates.
+set_multicycle_path 2 -setup -end -from [get_clocks {ddr_fclk4}] -to [get_pins {sdram/u_ddr3/u_gate_b/CE sdram/u_ddr3/u_gate_l/CE}]
+// DQS HOLD, driven from pclk: the same, for both byte lanes.
+set_multicycle_path 2 -setup -end -from [get_clocks {ddr_pclk}] -to [get_pins {sdram/u_ddr3/gen_dqs_controller[0].u_dqs/HOLD sdram/u_ddr3/gen_dqs_controller[1].u_dqs/HOLD}]
+// Static while the clock restarts; the SERDES reset is released while fclk is stopped.
+set_false_path -from [get_regs {sdram/stop_ph_*}]
+set_false_path -from [get_regs {sdram/u_ddr3/serdes_rst_*}]
