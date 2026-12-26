@@ -1367,7 +1367,7 @@ wire [127:0] dbg_all = ddr_rows;
 reg [7:0] late_n = 8'd0, wrong_n = 8'd0;
 always @(posedge mclk) begin
     if (!loaded) begin late_n <= 8'd0; wrong_n <= 8'd0; end
-    else if (sysclkf_ce && rom_rd && snes_resetn) begin
+    else if (sysclkf_ce && rom_rd && !BSRAM_OE_N && snes_resetn) begin      // BSRAM_OE_N is the plain CPU/DMA read strobe
         if (rom_req != ddr_rom_ack && late_n != 8'hFF) late_n <= late_n + 8'd1;
         if (ROM_ADDR[22:1] != rom_addr_sd[22:1] && wrong_n != 8'hFF) wrong_n <= wrong_n + 8'd1;
     end

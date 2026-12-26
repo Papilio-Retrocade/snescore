@@ -615,12 +615,9 @@ always @(posedge pclk) begin
     end
 end
 
-// ack toggles into the mclk domain (two-flop synchronizer)
-reg [3:0] ack_s1 = 4'd0;
-always @(posedge mclk) begin
-    ack_s1 <= {rv_ack_p, bsram_ack_p, wram_ack_p, rom_ack_p};
-    {rv_req_ack, bsram_req_ack, wram_ack_m, rom_req_ack} <= ack_s1;
-end
+// ack toggles into the mclk domain. One flop only: it has a whole mclk (46 ns) to settle before anything uses it, and a
+// second one would make back-to-back FastROM requests go out an mclk late.
+always @(posedge mclk) {rv_req_ack, bsram_req_ack, wram_ack_m, rom_req_ack} <= {rv_ack_p, bsram_ack_p, wram_ack_p, rom_ack_p};
 
 assign rom_done = 1'b0;
 assign bsram_done = 1'b0;
