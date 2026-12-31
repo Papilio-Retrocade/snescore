@@ -187,8 +187,8 @@ hid hid (
 );
 
 
-// the osd can be opened via select+start
-wire osd_combo = joy1_btns == 12'b0000_0000_1100;
+// Select+Start is NOT an osd shortcut here: both buttons go to the core.
+// The Companion opens the osd on a ~1 s Select+Start hold instead.
 
 sysctrl sysctrl (
         .clk(clk),
@@ -208,7 +208,7 @@ sysctrl sysctrl (
         .int_in( { 4'b0000, sdc_int, 3'b000 }),
         .int_ack( int_ack ),
 
-        .buttons( { buttons[1] || osd_combo, buttons[0] } ),
+        .buttons( { buttons[1], buttons[0] } ),
         .color()
 );
 
